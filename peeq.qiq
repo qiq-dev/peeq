@@ -25,7 +25,7 @@ function query(string sql): Rows {
 }
 
 // Runs a query and writes its rows to a file, in the format its name ends
-// with: .csv, .tsv, .json, or .jsonl. Returns how many rows there are.
+// with: .csv, .tsv, .json, .jsonl, or .parquet. Returns how many rows there are.
 function export(string sql, string path): int {
     return new Query(sql)->writeTo(path);
 }
@@ -142,7 +142,7 @@ final class Query {
     }
 
     // Runs the query and writes its rows to a file, in `format` ("csv",
-    // "tsv", "json", or "jsonl"), or else the one its name ends with. The
+    // "tsv", "json", "jsonl", or "parquet"), or else the one its name ends with. The
     // file is replaced once all the rows are written, so it may be the one
     // the query reads. Returns how many rows there are.
     function writeTo(string path, ?string format = null): int {
@@ -201,7 +201,7 @@ final class Query {
 private function output_format(string name): Format {
     ?Format format = Format::tryFrom(name);
     if (format == null || format == Format::Table) {
-        throw new QueryException("can't write the format '" + name + "': it's csv, tsv, json, or jsonl");
+        throw new QueryException("can't write the format '" + name + "': it's csv, tsv, json, jsonl, or parquet");
     }
     return format;
 }

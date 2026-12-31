@@ -2,11 +2,14 @@ import Test from "std/testing";
 import query, export, describe, Query, Rows, ColumnInfo from "./peeq";
 import QueryException from "./errors";
 import run from "./cli";
-import ParquetFile, Chunk from "./schema";
+import ParquetFile, Chunk, Kind from "./schema";
+import Snappy from "./snappy";
+import decompress from "./compression";
 import ParquetReader from "./parquet";
 import Field from "./reader";
 import Batch, Type from "./column";
-import temp_file, file_put_contents, file_put_bytes, file_get_contents, file_get_bytes, unlink from "std/file";
+import temp_file, file_exists, file_put_contents, file_put_bytes, file_get_contents, file_get_bytes,
+    unlink from "std/file";
 import gzencode from "std/compress";
 
 function users(): string {
@@ -492,7 +495,98 @@ function test_damaged_parquet(Test t): void {
     contains(t, error_of(fn() => new Query("select * from '" + path + "'")->format("parquet")->run()->toJson()),
         "isn't a Parquet file");
     unlink(path);
-    contains(t, error_of(fn() => to_string(export("select 1", "out.parquet"))), "can't write Parquet");
+}
+
+// The rows of a file with the given text, written as Parquet and read back.
+function through_parquet(string text, string sql): Rows {
+    string path = temp_file("peeq-test-");
+    string stored = path + ".parquet";
+    file_put_contents(path, text);
+    try {
+        new Query(str_replace(sql, "@", "'" + path + "'"))->writeTo(stored);
+        return query("select * from '" + stored + "'");
+    } finally {
+        unlink(path);
+        if (file_exists(stored)) {
+            unlink(stored);
+        }
+    }
+}
+
+function test_writing_parquet(Test t): void {
+    string text = `{"i":-5,"x":-0.5,"b":true,"t":"Zoë","j":{"a":[1,null]},"n":null}
+`
+        + `{"i":null,"x":5e-324,"b":null,"t":"","j":[],"n":null}
+`
+        + `{"i":9223372036854775807,"x":1.7976931348623157e+308,"b":false,"t":null,"j":null,"n":null}
+`;
+    foreach (["select * from @", "select * from @ limit 3", "select * from @ order by b is null and x < 0"] as sql) {
+        t->equal(through_parquet(text, sql)->toJson(), on(text, "select * from @"));
+    }
+    t->equal(array_map(through_parquet(text, "select i, x, b, t, j from @")->columns(),
+        fn(ColumnInfo column) => column->type), ["int", "double", "bool", "text", "json"]);
+    t->equal(through_parquet(text, "select t from @ where i = 0")->toJson(), "[]");
+    t->equal(through_parquet(text, "select b, count(*) as n, 1 as one from @ group by b order by b")->toJson(),
+        `[{"b":false,"n":1,"one":1},{"b":true,"n":1,"one":1},{"b":null,"n":1,"one":1}]`);
+}
+
+// How the columns of a CSV file with one column are stored.
+function stored_as(string[] values): Kind {
+    string path = temp_file("peeq-test-");
+    file_put_contents(path, "a\n" + implode(values, "\n") + "\n");
+    try {
+        export("select * from '" + path + "'", path + ".parquet");
+        Kind kind = new ParquetFile("test", path + ".parquet")->leaves[0]->kind;
+        string read = query("select a from '" + path + ".parquet'")->toJson();
+        return read == query("select a from '" + path + "'")->toJson() ? kind : Kind::Bytes;
+    } finally {
+        unlink(path);
+        unlink(path + ".parquet");
+    }
+}
+
+function test_dates_in_parquet(Test t): void {
+    t->equal(stored_as(["2026-12-31", "", "0001-01-01", "2024-02-29", "9999-12-31"]), Kind::Date);
+    t->equal(stored_as(["2026-12-31 10:00:00", "1969-12-31 23:59:59.000001", "1600-02-29 00:00:00.5"]),
+        Kind::Timestamp);
+    // These would read back differently, or aren't dates.
+    foreach (["2025-02-29", "2026-1-01", "0000-01-01", "2026-12-31T10:00:00", "2026-12-31 10:00:00.50",
+        "2026-12-31 24:00:00", "2026-12-31 10:00:00.1234567", "2026-12-31 10:00", "2026-12-31 "] as text) {
+        t->equal(stored_as([text]), Kind::Text);
+    }
+    t->equal(stored_as(["2026-12-31", "2026-12-31 10:00:00"]), Kind::Text);
+
+    // Groups of rows are written before the last one shows it isn't all
+    // dates.
+    string[] many = array_repeat("2026-12-31", 130000);
+    t->equal(stored_as(many), Kind::Date);
+    many[] = "soon";
+    t->equal(stored_as(many), Kind::Text);
+}
+
+function test_parquet_pages(Test t): void {
+    // Runs, few values, many values, and nulls, over several pages.
+    string[] lines = ["run,few,many,some"];
+    for (int row = 0; row < 50000; row++) {
+        lines[] = f"{row / 1000},v{row * 7 % 13},{row * 7919 % 100003},{row % 3 == 0 ? "" : to_string(row)}";
+    }
+    string text = implode(lines, "\n") + "\n";
+    t->equal(through_parquet(text, "select * from @")->toJson() == on(text, "select * from @"), true);
+}
+
+function test_snappy(Test t): void {
+    byte[] mixed = [];
+    for (int at = 0; at < 200000; at++) {
+        mixed[] = to_byte(at % 5000 < 2500 ? at * at / 7 % 251 : 65 + at / 3 % 4);
+    }
+    Snappy snappy = new Snappy();
+    foreach ([0, 1, 3, 4, 5, 60, 61, 256, 257, 65535, 65536, 65537, 200000] as size) {
+        foreach ([mixed[:size], new byte[size]] as data) {
+            byte[] packed = snappy->compress(data);
+            t->equal(decompress(packed, 1, size) == data, true);
+        }
+    }
+    t->equal(len(snappy->compress(new byte[100000])) < 6000, true);
 }
 
 function test_zero_bytes(Test t): void {

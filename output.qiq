@@ -1,4 +1,4 @@
-// Writes results as CSV, JSON, or a table.
+// Writes results as CSV, JSON, or a table. Parquet is in store.qiq.
 import QueryException from "./errors";
 import Column, Type, Batch from "./column";
 import csv_format from "std/csv";
@@ -9,6 +9,7 @@ enum Format: string {
     case Tsv = "tsv";
     case Json = "json";
     case JsonLines = "jsonl";
+    case Parquet = "parquet";
     case Table = "table";
 
     // The format a file's name asks for.
@@ -23,20 +24,23 @@ enum Format: string {
             case ".jsonl", ".ndjson":
                 return Format::JsonLines;
             case ".parquet":
-                throw new QueryException("can't write Parquet files yet: use .csv, .tsv, .json, or .jsonl");
+                return Format::Parquet;
             default:
                 throw new QueryException("can't tell what format to write " + path
-                    + " in: name it .csv, .tsv, .json, or .jsonl, or say which format to use");
+                    + " in: name it .csv, .tsv, .json, .jsonl, or .parquet, or say which format to use");
         }
     }
 }
 
 // Results are written in parts, which different processes can make: the
-// start, the rows, some at a time, and the end.
+// start, the rows, some at a time, and the end. For Parquet, this only says
+// what's wanted.
 final class Writer {
     private string[] keys;
+    // For Parquet, the columns whose dates have to stay text.
+    public bool[] asText = [];
 
-    function __construct(private Format format, private string[] names) {
+    function __construct(public Format format, private string[] names) {
         this->keys = array_map(names, fn(string name) => json_encode(name) + ":");
     }
 

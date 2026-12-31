@@ -1,0 +1,110 @@
+// Compresses with Snappy, which Parquet files usually use: each part of the
+// data that was seen shortly before is written as where to copy it from.
+
+// Compresses one thing after another, using the same memory.
+final class Snappy {
+    // Matches are looked for within a block, so that distances take 16 bits.
+    const int BLOCK = 65536;
+    const int SLOTS = 16384;
+
+    // Where some four bytes were last seen, by their hash.
+    private int[] seen;
+    private byte[] out = [];
+    private int written = 0;
+
+    function __construct() {
+        this->seen = new int[Snappy::SLOTS];
+    }
+
+    function compress(byte[] data): byte[] {
+        int size = len(data);
+        // The most it can take, if nothing repeats.
+        this->out = new byte[32 + size + size / 6];
+        this->written = 0;
+        int rest = size;
+        while (rest > 127) {
+            this->put((rest & 127) | 128);
+            rest = rest >> 7;
+        }
+        this->put(rest);
+        for (int start = 0; start < size; start += Snappy::BLOCK) {
+            this->block(data, start, start + Snappy::BLOCK < size ? start + Snappy::BLOCK : size);
+        }
+        return this->out[:this->written];
+    }
+
+    private function put(int value): void {
+        this->out[this->written] = to_byte(value);
+        this->written++;
+    }
+
+    private function block(byte[] data, int start, int end): void {
+        int[] seen = this->seen;
+        for (int slot = 0; slot < Snappy::SLOTS; slot++) {
+            seen[slot] = -1;
+        }
+        int from = start;
+        int at = start;
+        int last = end - 4;
+        // The longer nothing matches, the bigger the steps.
+        int misses = 32;
+        while (at <= last) {
+            int four = to_int(data[at]) | (to_int(data[at + 1]) << 8) | (to_int(data[at
+                + 2]) << 16) | (to_int(data[at + 3]) << 24);
+            int slot = ((four * 506832829) >> 18) & 16383;
+            int before = seen[slot];
+            seen[slot] = at;
+            if (before < 0 || data[before] != data[at] || data[before + 1] != data[at + 1]
+                || data[before + 2] != data[at + 2]
+                || data[before + 3] != data[at + 3]) {
+                at += misses >> 5;
+                misses++;
+                continue;
+            }
+            misses = 32;
+            int length = 4;
+            while (at + length < end && data[before + length] == data[at + length]) {
+                length++;
+            }
+            this->literal(data, from, at);
+            this->copy(at - before, length);
+            at += length;
+            from = at;
+        }
+        this->literal(data, from, end);
+    }
+
+    // Bytes as they are.
+    private function literal(byte[] data, int from, int to): void {
+        int length = to - from;
+        if (length == 0) {
+            return;
+        }
+        if (length <= 60) {
+            this->put((length - 1) << 2);
+        } else if (length <= 256) {
+            this->put(60 << 2);
+            this->put(length - 1);
+        } else {
+            this->put(61 << 2);
+            this->put((length - 1) & 255);
+            this->put((length - 1) >> 8);
+        }
+        byte[] out = this->out;
+        int at = this->written;
+        for (int index = 0; index < length; index++) {
+            out[at + index] = data[from + index];
+        }
+        this->written += length;
+    }
+
+    private function copy(int distance, int length): void {
+        while (length > 0) {
+            int part = length > 64 ? 64 : length;
+            this->put(((part - 1) << 2) | 2);
+            this->put(distance & 255);
+            this->put(distance >> 8);
+            length -= part;
+        }
+    }
+}

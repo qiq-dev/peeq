@@ -10,6 +10,7 @@ import Node from "./nodes";
 import Joined from "./join";
 import spread, keep from "./filter";
 import Writer, Format from "./output";
+import ParquetWriter, StoredGroup, Stored, stored_kinds, parquet_footer from "./store";
 import File, unlink, temp_file, file_get_contents from "std/file";
 import parallel, Task, WorkerException from "std/async";
 import min from "std/math";
@@ -24,6 +25,8 @@ private class Part {
     // The file its rows were written to, and how many there are.
     public string path = "";
     public int written = 0;
+    // For Parquet, what's in that file.
+    public StoredGroup[] stored = [];
     // What went wrong: "record" (at `position`), "query", "misfit" (`field`
     // needs `type`), or "key" for a new JSON key.
     public string failure = "";
@@ -55,9 +58,12 @@ function answer(Select select, Source[] sources, int jobs): Answer {
 
 // Runs a query and writes its rows to a file.
 function write_answer(Select select, Source[] sources, int jobs, Format format, File output): int {
+    // The Parquet columns that turned out to have dates and other text.
+    map[string, bool] mixed = {};
     while (true) {
         Plan plan = plan_for(select, sources);
         Writer writer = new Writer(format, plan->names);
+        writer->asText = array_map(plan->names, fn(string name) => map_key_exists(mixed, name));
         if (plan->grouped || len(plan->orders) > 0 || plan->limit >= 0 || plan->offset > 0) {
             ?(Part[]) parts = read_parts(plan, sources, jobs, null);
             if (parts == null) {
@@ -65,6 +71,9 @@ function write_answer(Select select, Source[] sources, int jobs, Format format, 
             }
             Batch rows = finish(plan, parts);
             close_sources(sources);
+            if (format == Format::Parquet) {
+                return store_rows(plan, rows, writer, output);
+            }
             output->write(writer->start());
             for (int from = 0; from < rows->size; from += Reader::ROWS) {
                 string text = writer->rows(slice(rows, from, min(rows->size, from + Reader::ROWS)));
@@ -80,6 +89,20 @@ function write_answer(Select select, Source[] sources, int jobs, Format format, 
         if (parts == null) {
             continue;
         }
+        Stored[] kinds = [];
+        if (format == Format::Parquet) {
+            bool[] asText = writer->asText[:];
+            kinds = stored_kinds(all_stored(parts), stored_types(plan), asText);
+            if (asText != writer->asText) {
+                remove_files(parts);
+                foreach (asText as index => isMixed) {
+                    if (isMixed) {
+                        mixed[plan->names[index]] = true;
+                    }
+                }
+                continue;
+            }
+        }
         // An open file can still be read once it's deleted. Doing that now
         // leaves nothing behind if writing the output ends the program, as
         // it does when it's piped to head.
@@ -93,6 +116,9 @@ function write_answer(Select select, Source[] sources, int jobs, Format format, 
         }
         close_sources(sources);
         try {
+            if (format == Format::Parquet) {
+                return join_parquet(plan, parts, files, kinds, output);
+            }
             output->write(writer->start());
             int written = 0;
             foreach (parts as index => part) {
@@ -100,13 +126,7 @@ function write_answer(Select select, Source[] sources, int jobs, Format format, 
                 if (written == 0 && part->written > 0) {
                     file->seek(writer->extra());
                 }
-                while (true) {
-                    byte[] data = file->read(1048576);
-                    if (len(data) == 0) {
-                        break;
-                    }
-                    output->writeBytes(data);
-                }
+                copy_rest(file, output);
                 written += part->written;
             }
             output->write(writer->end(written == 0));
@@ -115,6 +135,85 @@ function write_answer(Select select, Source[] sources, int jobs, Format format, 
             foreach (files as file) {
                 file->close();
             }
+        }
+    }
+}
+
+// Copies the rest of a file, and returns how many bytes that was.
+private function copy_rest(File from, File to): int {
+    int copied = 0;
+    while (true) {
+        byte[] data = from->read(1048576);
+        if (len(data) == 0) {
+            return copied;
+        }
+        to->writeBytes(data);
+        copied += len(data);
+    }
+}
+
+private function stored_types(Plan plan): Type[] {
+    return array_map(plan->outputs, fn(Node node) => node->type);
+}
+
+private function all_stored(Part[] parts): StoredGroup[] {
+    StoredGroup[] groups = [];
+    foreach (parts as part) {
+        foreach (part->stored as group) {
+            groups[] = group;
+        }
+    }
+    return groups;
+}
+
+// Writes a Parquet file with the rows that the parts' files have.
+private function join_parquet(Plan plan, Part[] parts, File[] files, Stored[] kinds, File output): int {
+    output->write("PAR1");
+    int at = 4;
+    int rows = 0;
+    int[] starts = [];
+    foreach (parts as index => part) {
+        foreach (part->stored as group) {
+            starts[] = at;
+            rows += group->rows;
+        }
+        at += copy_rest(files[index], output);
+    }
+    output->writeBytes(parquet_footer(plan->names, kinds, all_stored(parts), starts));
+    return rows;
+}
+
+// Writes a Parquet file with rows that are in memory.
+private function store_rows(Plan plan, Batch rows, Writer writer, File output): int {
+    Type[] types = stored_types(plan);
+    bool[] asText = writer->asText[:];
+    while (true) {
+        Part part = new Part([]);
+        part->path = temp_file("peeq-");
+        File file = File::open(part->path, "w");
+        try {
+            ParquetWriter parquet = new ParquetWriter(file, types, asText);
+            for (int from = 0; from < rows->size; from += ParquetWriter::ROWS) {
+                parquet->add(slice(rows, from, min(rows->size, from + ParquetWriter::ROWS)));
+            }
+            parquet->flush();
+            file->close();
+            part->stored = parquet->groups;
+            bool[] mixed = asText[:];
+            Stored[] kinds = stored_kinds(part->stored, types, mixed);
+            if (mixed != asText) {
+                asText = mixed;
+                continue;
+            }
+            File written = File::open(part->path);
+            try {
+                return join_parquet(plan, [part], [written], kinds, output);
+            } finally {
+                written->close();
+            }
+        } finally {
+            file->close();
+            remove_files([part]);
         }
     }
 }
@@ -325,6 +424,7 @@ private function read_piece(Plan plan, Source source, Joined[] joined, Piece pie
                 }
                 pipeline->start(batch);
             }
+            pipeline->finish();
             part->end = reader->position;
         });
     } finally {
@@ -339,12 +439,25 @@ private final class Pipeline {
     // Whether there are enough rows.
     public bool done = false;
     private int enough;
+    private ?ParquetWriter parquet = null;
 
     function __construct(private Plan plan, private Joined[] joined, private Part part, private ?Writer writer,
         private ?File file) {
         this->enough = enough(plan);
         this->done = this->enough == 0;
         part->groups = plan->grouped ? plan->groups() : null;
+        if (writer != null && file != null && writer->format == Format::Parquet) {
+            this->parquet = new ParquetWriter(file, stored_types(plan), writer->asText);
+        }
+    }
+
+    // Writes what's still waiting to be.
+    function finish(): void {
+        ?ParquetWriter parquet = this->parquet;
+        if (parquet != null) {
+            parquet->flush();
+            this->part->stored = parquet->groups;
+        }
     }
 
     function start(Batch batch): void {
@@ -378,6 +491,11 @@ private final class Pipeline {
         Batch results = new Batch(array_map(plan->outputs, fn(Node node) => node->eval(rows)), rows->size);
         foreach (plan->orders as order) {
             results->columns[] = order->eval(rows);
+        }
+        ?ParquetWriter parquet = this->parquet;
+        if (parquet != null) {
+            parquet->add(results);
+            return;
         }
         ?Writer writer = this->writer;
         if (writer != null) {

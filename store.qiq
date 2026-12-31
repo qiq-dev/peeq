@@ -1,0 +1,712 @@
+// Writes Parquet files. Each process writes whole groups of rows to a file
+// of its own; the footer that says where everything is goes after them all.
+import Column, Type, Batch from "./column";
+import ThriftWriter from "./thrift";
+import Snappy from "./snappy";
+import days_of, micros_of from "./dates";
+import File from "std/file";
+import min from "std/math";
+
+// How a column is stored. Text that's all dates or times is stored as that,
+// which reads back as the same text.
+enum Stored {
+    case Bool;
+    case Int;
+    case Double;
+    case Text;
+    case Json;
+    case Date;
+    case Timestamp;
+    // Only nulls so far: it can be stored as anything.
+    case Nothing;
+}
+
+// One column of a group, once it's written.
+class StoredChunk {
+    public Stored kind = Stored::Nothing;
+    // Where it starts in the process's file, and how much of it is the
+    // dictionary, if there is one.
+    public int start = 0;
+    public int dictionary = 0;
+    public int size = 0;
+    // Its size before compression.
+    public int raw = 0;
+    public bool compressed = false;
+    public int nulls = 0;
+    // The lowest and highest value, if they're known.
+    public bool bounded = false;
+    public byte[] low = [];
+    public byte[] high = [];
+}
+
+class StoredGroup {
+    public StoredChunk[] chunks = [];
+
+    function __construct(public int rows) {}
+}
+
+final class ParquetWriter {
+    const int ROWS = 122880;
+    const int PAGE = 20480;
+    // How much text a group has before it's written, whatever its rows.
+    const int TEXT = 67108864;
+
+    public StoredGroup[] groups = [];
+    private Batch rows;
+    private int text = 0;
+    private int at = 0;
+    private Snappy snappy;
+    private Doubles doubles;
+
+    // `asText` are the columns whose dates have to stay text, as others in
+    // them aren't dates.
+    function __construct(private File file, private Type[] types, private bool[] asText) {
+        this->rows = Batch::empty(types);
+        this->snappy = new Snappy();
+        this->doubles = new Doubles();
+    }
+
+    function add(Batch batch): void {
+        // Some rows may have been worked out with more columns than are
+        // wanted.
+        this->rows->append(new Batch(batch->columns[:len(this->types)], batch->size));
+        foreach (this->types as index => type) {
+            if (type->isText()) {
+                Column column = batch->columns[index];
+                foreach (column->texts as text) {
+                    this->text += len(text);
+                }
+            }
+        }
+        if (this->rows->size >= ParquetWriter::ROWS || this->text >= ParquetWriter::TEXT) {
+            this->flush();
+        }
+    }
+
+    // Writes the rows that are waiting.
+    function flush(): void {
+        if (this->rows->size == 0) {
+            return;
+        }
+        StoredGroup group = new StoredGroup(this->rows->size);
+        foreach (this->rows->columns as index => column) {
+            group->chunks[] = this->chunk(column, this->asText[index]);
+        }
+        this->groups[] = group;
+        this->rows = Batch::empty(this->types);
+        this->text = 0;
+    }
+
+    private function chunk(Column column, bool asText): StoredChunk {
+        StoredChunk chunk = new StoredChunk();
+        chunk->start = this->at;
+        int count = column->size;
+        bool[] nulls = column->nulls;
+        foreach (nulls as isNull) {
+            chunk->nulls += isNull ? 1 : 0;
+        }
+        // What's stored: text, or else whole numbers, which for doubles are
+        // their bits.
+        string[] texts = [];
+        int[] numbers = [];
+        int width = 8;
+        if (chunk->nulls == count) {
+            numbers = new int[count];
+        } else {
+            switch (column->type) {
+                case Type::Text:
+                    chunk->kind = Stored::Text;
+                    texts = column->texts;
+                    if (!asText) {
+                        (Stored kind, int[] moments) = moments_of(column);
+                        if (kind != Stored::Text) {
+                            chunk->kind = kind;
+                            numbers = moments;
+                            texts = [];
+                            width = kind == Stored::Date ? 4 : 8;
+                        }
+                    }
+                case Type::Json:
+                    chunk->kind = Stored::Json;
+                    texts = column->texts;
+                case Type::Double:
+                    chunk->kind = Stored::Double;
+                    numbers = this->doubles->bits(column);
+                case Type::Bool:
+                    chunk->kind = Stored::Bool;
+                    numbers = column->ints;
+                default:
+                    chunk->kind = Stored::Int;
+                    numbers = column->ints;
+            }
+        }
+        bool isText = len(texts) > 0;
+        this->bound(chunk, column, texts, numbers, width);
+
+        int[] indexes = [];
+        byte[][] pages = [];
+        byte[][] headers = [];
+        if (chunk->kind != Stored::Bool && chunk->kind != Stored::Nothing) {
+            int[] chosen = [];
+            indexes = isText ? text_dictionary(texts, nulls, chosen) : number_dictionary(numbers, nulls, chosen);
+            if (len(indexes) > 0) {
+                pages[] = isText ? plain_texts(texts, chosen) : plain_numbers(numbers, chosen, width);
+                headers[] = [];
+                chunk->dictionary = len(chosen);
+            }
+        }
+        bool hasDictionary = len(indexes) > 0;
+        int bits = 1;
+        while (1 << bits < chunk->dictionary) {
+            bits++;
+        }
+        for (int from = 0; from < count; from += ParquetWriter::PAGE) {
+            int to = min(count, from + ParquetWriter::PAGE);
+            int[] rows = [];
+            for (int row = from; row < to; row++) {
+                if (len(nulls) == 0 || !nulls[row]) {
+                    rows[] = row;
+                }
+            }
+            // First which rows are null, after how many bytes that takes.
+            byte[] levels = [];
+            if (len(rows) == to - from) {
+                pack_run(levels, 1, to - from, 1);
+            } else {
+                int[] there = new int[to - from];
+                foreach (rows as row) {
+                    there[row - from] = 1;
+                }
+                pack(levels, there, 1);
+            }
+            byte[] page = little_bytes(len(levels), 4);
+            append_bytes(page, levels);
+            if (hasDictionary) {
+                page[] = to_byte(bits);
+                pack(page, array_map(rows, fn(int row) => indexes[row]), bits);
+            } else if (chunk->kind == Stored::Bool) {
+                append_bytes(page, plain_flags(numbers, rows));
+            } else if (chunk->kind != Stored::Nothing) {
+                append_bytes(page, isText ? plain_texts(texts, rows) : plain_numbers(numbers, rows, width));
+            }
+            pages[] = page;
+            headers[] = [];
+        }
+
+        // Compressing has to be worth what it costs to undo.
+        byte[][] packed = array_map(pages, fn(byte[] page) => this->snappy->compress(page));
+        int before = 0;
+        int after = 0;
+        foreach (pages as index => page) {
+            before += len(page);
+            after += len(packed[index]);
+        }
+        chunk->compressed = after < before - before / 16;
+        foreach (pages as index => page) {
+            byte[] body = chunk->compressed ? packed[index] : page;
+            bool isDictionary = hasDictionary && index == 0;
+            int first = (hasDictionary ? index - 1 : index) * ParquetWriter::PAGE;
+            byte[] header = page_header(len(page), len(body), isDictionary,
+                isDictionary ? chunk->dictionary : min(count - first, ParquetWriter::PAGE), hasDictionary);
+            this->file->writeBytes(header);
+            this->file->writeBytes(body);
+            chunk->raw += len(header) + len(page);
+            chunk->size += len(header) + len(body);
+            if (isDictionary) {
+                chunk->dictionary = chunk->size;
+            }
+        }
+        this->at += chunk->size;
+        return chunk;
+    }
+
+    // Finds the lowest and highest value.
+    private function bound(StoredChunk chunk, Column column, string[] texts, int[] numbers, int width): void {
+        if (chunk->kind == Stored::Nothing || chunk->kind == Stored::Json) {
+            return;
+        }
+        bool[] nulls = column->nulls;
+        int low = -1;
+        int high = -1;
+        for (int row = 0; row < column->size; row++) {
+            if (len(nulls) > 0 && nulls[row]) {
+                continue;
+            }
+            if (low < 0) {
+                low = row;
+                high = row;
+            } else if (chunk->kind == Stored::Text) {
+                low = strcmp(texts[row], texts[low]) < 0 ? row : low;
+                high = strcmp(texts[row], texts[high]) > 0 ? row : high;
+            } else if (chunk->kind == Stored::Double) {
+                low = column->doubles[row] < column->doubles[low] ? row : low;
+                high = column->doubles[row] > column->doubles[high] ? row : high;
+            } else {
+                low = numbers[row] < numbers[low] ? row : low;
+                high = numbers[row] > numbers[high] ? row : high;
+            }
+        }
+        chunk->bounded = true;
+        if (chunk->kind == Stored::Text) {
+            chunk->low = string_to_bytes(texts[low]);
+            chunk->high = string_to_bytes(texts[high]);
+            // Long ones would only make the footer large.
+            chunk->bounded = len(chunk->low) <= 256 && len(chunk->high) <= 256;
+        } else if (chunk->kind == Stored::Double) {
+            // 0 may be either of 0.0 and -0.0, whichever was found.
+            chunk->low = little_bytes(column->doubles[low] == 0.0 ? 1 << 63 : numbers[low], 8);
+            chunk->high = little_bytes(column->doubles[high] == 0.0 ? 0 : numbers[high], 8);
+        } else {
+            int size = chunk->kind == Stored::Bool ? 1 : width;
+            chunk->low = little_bytes(numbers[low], size);
+            chunk->high = little_bytes(numbers[high], size);
+        }
+    }
+}
+
+// Whether a text column is all dates or all times, and what they are as
+// numbers.
+private function moments_of(Column column): (Stored, int[]) {
+    int[] numbers = new int[column->size];
+    Stored kind = Stored::Nothing;
+    string before = "";
+    int number = 0;
+    for (int row = 0; row < column->size; row++) {
+        if (len(column->nulls) > 0 && column->nulls[row]) {
+            continue;
+        }
+        string text = column->texts[row];
+        if (text != before || kind == Stored::Nothing) {
+            byte[] bytes = string_to_bytes(text);
+            ?int days = days_of(bytes);
+            Stored found = len(bytes) == 10 ? Stored::Date : Stored::Timestamp;
+            if (days == null || (kind != Stored::Nothing && kind != found)) {
+                return (Stored::Text, []);
+            }
+            number = days;
+            if (found == Stored::Timestamp) {
+                ?int micros = micros_of(bytes);
+                if (micros == null) {
+                    return (Stored::Text, []);
+                }
+                number = days * 86400000000 + micros;
+            }
+            kind = found;
+            before = text;
+        }
+        numbers[row] = number;
+    }
+    return (kind, numbers);
+}
+
+// Gives each different value a number, and returns each row's. `chosen` gets
+// a row that has each one. Returns nothing if most values are different.
+private function text_dictionary(string[] texts, bool[] nulls, int[] chosen): int[] {
+    map[string, int] known = {};
+    int[] indexes = new int[len(texts)];
+    int seen = 0;
+    foreach (texts as row => text) {
+        if (len(nulls) > 0 && nulls[row]) {
+            continue;
+        }
+        int index = known[text] ?? -1;
+        if (index < 0) {
+            index = len(chosen);
+            known[text] = index;
+            chosen[] = row;
+            if (too_many(index, seen)) {
+                return [];
+            }
+        }
+        indexes[row] = index;
+        seen++;
+    }
+    return len(chosen) * 2 > seen ? [] : indexes;
+}
+
+private function number_dictionary(int[] numbers, bool[] nulls, int[] chosen): int[] {
+    map[int, int] known = {};
+    int[] indexes = new int[len(numbers)];
+    int seen = 0;
+    foreach (numbers as row => number) {
+        if (len(nulls) > 0 && nulls[row]) {
+            continue;
+        }
+        int index = known[number] ?? -1;
+        if (index < 0) {
+            index = len(chosen);
+            known[number] = index;
+            chosen[] = row;
+            if (too_many(index, seen)) {
+                return [];
+            }
+        }
+        indexes[row] = index;
+        seen++;
+    }
+    return len(chosen) * 2 > seen ? [] : indexes;
+}
+
+private function too_many(int different, int seen): bool {
+    return different >= 32768 || (seen > 4096 && different * 2 > seen);
+}
+
+private function append_bytes(byte[] to, byte[] more): void {
+    array_splice(to, len(to), 0, more);
+}
+
+private function little_bytes(int value, int count): byte[] {
+    byte[] bytes = new byte[count];
+    for (int index = 0; index < count; index++) {
+        bytes[index] = to_byte((value >> (8 * index)) & 255);
+    }
+    return bytes;
+}
+
+private function plain_numbers(int[] numbers, int[] rows, int width): byte[] {
+    byte[] out = new byte[len(rows) * width];
+    int at = 0;
+    foreach (rows as row) {
+        int number = numbers[row];
+        for (int index = 0; index < width; index++) {
+            out[at + index] = to_byte(number & 255);
+            number = number >> 8;
+        }
+        at += width;
+    }
+    return out;
+}
+
+private function plain_texts(string[] texts, int[] rows): byte[] {
+    byte[] out = [];
+    foreach (rows as row) {
+        byte[] text = string_to_bytes(texts[row]);
+        int size = len(text);
+        array_push(out, to_byte(size & 255), to_byte((size >> 8) & 255), to_byte((size >> 16) & 255),
+            to_byte((size >> 24) & 255));
+        append_bytes(out, text);
+    }
+    return out;
+}
+
+private function plain_flags(int[] numbers, int[] rows): byte[] {
+    byte[] out = new byte[(len(rows) + 7) / 8];
+    foreach (rows as index => row) {
+        if (numbers[row] == 1) {
+            out[index / 8] = to_byte(to_int(out[index / 8]) | (1 << (index % 8)));
+        }
+    }
+    return out;
+}
+
+// The RLE and bit-packing hybrid: runs of a value as how many there are, and
+// the rest in eights, each value in as few bits as fit them all.
+private function pack(byte[] out, int[] values, int bits): void {
+    int count = len(values);
+    int at = 0;
+    // Where the values that aren't in a run start: always some eights.
+    int from = 0;
+    while (at < count) {
+        int run = 1;
+        while (at + run < count && values[at + run] == values[at]) {
+            run++;
+        }
+        if (run >= 16) {
+            pack_bits(out, values, from, at, bits);
+            pack_run(out, values[at], run, bits);
+            at += run;
+            from = at;
+        } else {
+            at += 8;
+        }
+    }
+    pack_bits(out, values, from, count, bits);
+}
+
+private function pack_varint(byte[] out, int value): void {
+    while (value > 127) {
+        out[] = to_byte((value & 127) | 128);
+        value = value >> 7;
+    }
+    out[] = to_byte(value);
+}
+
+private function pack_run(byte[] out, int value, int count, int bits): void {
+    pack_varint(out, count << 1);
+    for (int shift = 0; shift < bits; shift += 8) {
+        out[] = to_byte((value >> shift) & 255);
+    }
+}
+
+private function pack_bits(byte[] out, int[] values, int from, int to, int bits): void {
+    if (from >= to) {
+        return;
+    }
+    int groups = (to - from + 7) / 8;
+    pack_varint(out, (groups << 1) | 1);
+    int held = 0;
+    int filled = 0;
+    for (int at = from; at < from + groups * 8; at++) {
+        held |= (at < to ? values[at] : 0) << filled;
+        filled += bits;
+        while (filled >= 8) {
+            out[] = to_byte(held & 255);
+            held = held >> 8;
+            filled -= 8;
+        }
+    }
+}
+
+private function page_header(int raw, int size, bool isDictionary, int values, bool hasDictionary): byte[] {
+    ThriftWriter header = new ThriftWriter();
+    header->int32(1, isDictionary ? 2 : 0);
+    header->int32(2, raw);
+    header->int32(3, size);
+    header->begin(isDictionary ? 7 : 5);
+    header->int32(1, values);
+    header->int32(2, isDictionary || !hasDictionary ? 0 : 8);
+    if (!isDictionary) {
+        header->int32(3, 3);
+        header->int32(4, 3);
+    }
+    header->end();
+    header->end();
+    return header->data;
+}
+
+// The bits of doubles.
+private final class Doubles {
+    // 2 to the power of -1074 and up.
+    private double[] powers;
+    private int last = 1074;
+
+    function __construct() {
+        this->powers = new double[2098];
+        double power = 1;
+        for (int step = 0; step < 1074; step++) {
+            power = power / 2.0;
+        }
+        for (int step = 0; step < 2098; step++) {
+            this->powers[step] = power;
+            power = power * 2.0;
+        }
+    }
+
+    function bits(Column column): int[] {
+        int[] numbers = new int[column->size];
+        foreach (column->doubles as row => value) {
+            if (len(column->nulls) == 0 || !column->nulls[row]) {
+                numbers[row] = this->bitsOf(value);
+            }
+        }
+        return numbers;
+    }
+
+    private function bitsOf(double value): int {
+        int sign = value < 0.0 || (value == 0.0 && 1.0 / value < 0.0) ? 1 << 63 : 0;
+        double size = value < 0.0 ? -value : value;
+        if (size == 0.0) {
+            return sign;
+        }
+        double[] powers = this->powers;
+        // The highest power that isn't more than it, which is often the same
+        // as the last value's.
+        int power = this->last;
+        if (size < powers[power] || (power < 2097 && size >= powers[power + 1])) {
+            int low = 0;
+            int high = 2097;
+            while (low < high) {
+                int middle = (low + high + 1) / 2;
+                if (powers[middle] <= size) {
+                    low = middle;
+                } else {
+                    high = middle - 1;
+                }
+            }
+            power = low;
+            this->last = low;
+        }
+        // Multiplying by a power of two is exact, but one that's too large
+        // for a double takes two steps. powers[1074] is 1.
+        int exponent = power >= 52 ? power - 51 : 0;
+        int up = exponent == 0 ? 1074 : 1075 - exponent;
+        double digits = up > 1000 ? size * powers[2074] * powers[up + 74] : size * powers[up + 1074];
+        return sign | (exponent << 52) | (to_int(digits) & 4503599627370495);
+    }
+}
+
+// What each column is stored as, going by all the groups. Puts true in
+// `asText` for one that's only dates in some of them: they have to be written
+// again.
+function stored_kinds(StoredGroup[] groups, Type[] types, bool[] asText): Stored[] {
+    Stored[] kinds = [];
+    foreach (types as index => type) {
+        Stored kind = Stored::Nothing;
+        foreach (groups as group) {
+            Stored other = group->chunks[index]->kind;
+            if (kind == Stored::Nothing) {
+                kind = other;
+            } else if (other != Stored::Nothing && other != kind) {
+                asText[index] = true;
+            }
+        }
+        if (kind == Stored::Nothing) {
+            switch (type) {
+                case Type::Bool:
+                    kind = Stored::Bool;
+                case Type::Double:
+                    kind = Stored::Double;
+                case Type::Text, Type::Null:
+                    kind = Stored::Text;
+                case Type::Json:
+                    kind = Stored::Json;
+                default:
+                    kind = Stored::Int;
+            }
+        }
+        kinds[] = kind;
+    }
+    return kinds;
+}
+
+// What goes after the groups. `starts` says where each group's process's
+// file is in the whole one.
+function parquet_footer(string[] names, Stored[] kinds, StoredGroup[] groups, int[] starts): byte[] {
+    ThriftWriter meta = new ThriftWriter();
+    int total = 0;
+    foreach (groups as group) {
+        total += group->rows;
+    }
+    meta->int32(1, 1);
+    meta->list(2, len(names) + 1, 12);
+    meta->elementStruct();
+    meta->bytes(4, string_to_bytes("schema"));
+    meta->int32(5, len(names));
+    meta->end();
+    foreach (names as index => name) {
+        meta->elementStruct();
+        schema_element(meta, name, kinds[index]);
+        meta->end();
+    }
+    meta->int64(3, total);
+    meta->list(4, len(groups), 12);
+    foreach (groups as number => group) {
+        int raw = 0;
+        int size = 0;
+        meta->elementStruct();
+        meta->list(1, len(group->chunks), 12);
+        foreach (group->chunks as index => chunk) {
+            raw += chunk->raw;
+            size += chunk->size;
+            meta->elementStruct();
+            meta->int64(2, 0);
+            meta->begin(3);
+            chunk_details(meta, names[index], kinds[index], chunk, group->rows, starts[number] + chunk->start);
+            meta->end();
+            meta->end();
+        }
+        meta->int64(2, raw);
+        meta->int64(3, group->rows);
+        meta->int64(5, starts[number] + group->chunks[0]->start);
+        meta->int64(6, size);
+        meta->end();
+    }
+    meta->bytes(6, string_to_bytes("peeq"));
+    // The statistics are in each type's usual order.
+    meta->list(7, len(names), 12);
+    foreach (names as name) {
+        meta->elementStruct();
+        meta->begin(1);
+        meta->end();
+        meta->end();
+    }
+    meta->end();
+
+    byte[] footer = meta->data;
+    append_bytes(footer, little_bytes(len(footer), 4));
+    append_bytes(footer, string_to_bytes("PAR1"));
+    return footer;
+}
+
+// Parquet's number for how the values are stored.
+private function storage_of(Stored kind): int {
+    switch (kind) {
+        case Stored::Bool:
+            return 0;
+        case Stored::Date:
+            return 1;
+        case Stored::Double:
+            return 5;
+        case Stored::Text, Stored::Json, Stored::Nothing:
+            return 6;
+        default:
+            return 2;
+    }
+}
+
+private function schema_element(ThriftWriter meta, string name, Stored kind): void {
+    meta->int32(1, storage_of(kind));
+    // Any of them may be null.
+    meta->int32(3, 1);
+    meta->bytes(4, string_to_bytes(name));
+    // What the values mean: in the older way, and then the newer one.
+    switch (kind) {
+        case Stored::Text:
+            meta->int32(6, 0);
+            meta->begin(10);
+            meta->begin(1);
+            meta->end();
+            meta->end();
+        case Stored::Json:
+            meta->int32(6, 19);
+            meta->begin(10);
+            meta->begin(12);
+            meta->end();
+            meta->end();
+        case Stored::Date:
+            meta->int32(6, 6);
+            meta->begin(10);
+            meta->begin(6);
+            meta->end();
+            meta->end();
+        case Stored::Timestamp:
+            // The older way only has times in UTC, and these don't say.
+            meta->begin(10);
+            meta->begin(8);
+            meta->flag(1, false);
+            meta->begin(2);
+            meta->begin(2);
+            meta->end();
+            meta->end();
+            meta->end();
+            meta->end();
+        default:
+    }
+}
+
+private function chunk_details(ThriftWriter meta, string name, Stored kind, StoredChunk chunk, int rows,
+    int start): void {
+    meta->int32(1, storage_of(kind));
+    int[] encodings = chunk->dictionary > 0 ? [0, 3, 8] : [0, 3];
+    meta->list(2, len(encodings), 5);
+    foreach (encodings as encoding) {
+        meta->elementNumber(encoding);
+    }
+    meta->list(3, 1, 8);
+    meta->element(string_to_bytes(name));
+    meta->int32(4, chunk->compressed ? 1 : 0);
+    meta->int64(5, rows);
+    meta->int64(6, chunk->raw);
+    meta->int64(7, chunk->size);
+    meta->int64(9, start + chunk->dictionary);
+    if (chunk->dictionary > 0) {
+        meta->int64(11, start);
+    }
+    meta->begin(12);
+    meta->int64(3, chunk->nulls);
+    if (chunk->bounded) {
+        meta->bytes(5, chunk->high);
+        meta->bytes(6, chunk->low);
+    }
+    meta->end();
+}

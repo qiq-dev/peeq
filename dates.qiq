@@ -1,0 +1,63 @@
+// Dates and times that are text.
+
+// The days from 1 January 1970 to a date such as 2026-12-31, or null if the
+// text isn't one that's written exactly like that.
+function days_of(byte[] text): ?int {
+    if (len(text) < 10 || text[4] != 45 || text[7] != 45) {
+        return null;
+    }
+    int century = two_digits(text, 0);
+    int rest = two_digits(text, 2);
+    int month = two_digits(text, 5);
+    int day = two_digits(text, 8);
+    if (century < 0 || rest < 0 || month < 1 || month > 12 || day < 1) {
+        return null;
+    }
+    int year = century * 100 + rest;
+    bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    int longest = month == 2 ? (leap ? 29 : 28) : month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31;
+    if (year == 0 || day > longest) {
+        return null;
+    }
+    // Counting years from March puts the leap day at the end of one.
+    int years = month <= 2 ? year - 1 : year;
+    int dayOfYear = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+    return years * 365 + years / 4 - years / 100 + years / 400 + dayOfYear - 719468;
+}
+
+// The microseconds since midnight in a time such as 10:00:00.5, which is
+// text[11:] after a date and a space. Null if it isn't written like that, or
+// the fraction is longer or ends in 0: it would read back differently.
+function micros_of(byte[] text): ?int {
+    int size = len(text);
+    if (size < 19 || size == 20 || size > 26 || text[10] != 32 || text[13] != 58 || text[16] != 58) {
+        return null;
+    }
+    int hours = two_digits(text, 11);
+    int minutes = two_digits(text, 14);
+    int seconds = two_digits(text, 17);
+    if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59 || seconds < 0 || seconds > 59) {
+        return null;
+    }
+    int micros = 0;
+    if (size > 19) {
+        if (text[19] != 46 || text[size - 1] == 48) {
+            return null;
+        }
+        for (int at = 20; at < 26; at++) {
+            int digit = at < size ? to_int(text[at]) - 48 : 0;
+            if (digit < 0 || digit > 9) {
+                return null;
+            }
+            micros = micros * 10 + digit;
+        }
+    }
+    return ((hours * 60 + minutes) * 60 + seconds) * 1000000 + micros;
+}
+
+// -1 if they aren't digits.
+private function two_digits(byte[] text, int at): int {
+    int tens = to_int(text[at]) - 48;
+    int ones = to_int(text[at + 1]) - 48;
+    return tens < 0 || tens > 9 || ones < 0 || ones > 9 ? -1 : tens * 10 + ones;
+}

@@ -16,7 +16,7 @@ US         388      41.7
 ```sh
 peeq users.csv                                    # its columns, and the first rows
 peeq "select * from users.csv where age > 30" -o adults.json
-peeq events.jsonl.gz -o events.csv                # convert a whole file
+peeq events.jsonl.gz -o events.parquet            # convert a whole file
 curl -s https://example.com/data.json | peeq "select id, user.name from - limit 5"
 ```
 
@@ -58,7 +58,11 @@ peeq reads CSV, TSV, JSON (an array of objects), and JSON Lines, gzipped or not,
 - Decimals are `double`, so ones with more than 15 digits are rounded. NaN and infinity are null.
 - Binary values that aren't text are written as hex.
 - It reads files compressed with Snappy, gzip, Zstandard, and LZ4, but not Brotli or LZO, or encrypted files.
-- It can't write Parquet files yet.
+
+Written Parquet files are compressed with Snappy, and have the statistics that let `WHERE` skip parts of them.
+
+- A text column is stored as dates if all its values are written `2026-12-31`, or as timestamps if they're all written `2026-12-31 10:00:00`, with or without a fraction. They read back as the same text. To keep one as text, add something to it: `day || ' ' as day`.
+- Objects and arrays are stored as JSON text, not as structs and lists.
 
 ## SQL
 
@@ -114,8 +118,8 @@ It doesn't do subqueries or window functions, and it can't change a file with `I
 
 | Option | Does |
 | --- | --- |
-| `-o`, `--output <file>` | Writes the rows to a `.csv`, `.tsv`, `.json`, or `.jsonl` file. It may be the one that's read: it's replaced once the query has finished |
-| `-f`, `--format <format>` | Writes them as `table` (the default), `csv`, `tsv`, `json`, or `jsonl` |
+| `-o`, `--output <file>` | Writes the rows to a `.csv`, `.tsv`, `.json`, `.jsonl`, or `.parquet` file. It may be the one that's read: it's replaced once the query has finished |
+| `-f`, `--format <format>` | Writes them as `table` (the default), `csv`, `tsv`, `json`, `jsonl`, or `parquet` |
 | `-i`, `--input <format>` | Says what the file is: `csv`, `tsv`, `json`, `jsonl`, or `parquet` |
 | `-d`, `--delimiter <char>` | Says what's between a CSV file's fields |
 | `--no-header` | The first line isn't names: the columns are `column1`, `column2`, and so on |
@@ -195,6 +199,8 @@ On a Parquet file with the same 5 million rows (51 MB, written by pyarrow with S
 | Group them into 200,000 groups | 0.71 s | 0.21 s |
 
 `WHERE` makes Parquet files quicker to read. Groups of rows are skipped if the file's own statistics show that none can match, which works best when the file is sorted by the column. The columns that `WHERE` doesn't use are only read where some row does match.
+
+Converting that CSV file to Parquet took peeq 1.2 s and DuckDB 0.8 s, on a version of it with dates (302 MB). The files were 119 MB and 105 MB.
 
 A large file is shared among processes, except for a gzipped one, or a JSON array that doesn't start each object on a new line.
 

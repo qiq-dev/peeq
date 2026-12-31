@@ -19,9 +19,10 @@ With just a file, shows its columns and first rows. A CSV or JSON file
 can be gzipped, and - is standard input. For an array inside a JSON object, put its name after
 the file's: from data.json:users. Quote a file's name if it has spaces: from 'my file.csv'.
 
-  -o, --output <file>      write the rows to a file: .csv, .tsv, .json, or .jsonl
+  -o, --output <file>      write the rows to a file: .csv, .tsv, .json, .jsonl,
+                           or .parquet
   -f, --format <format>    how to write them: table (the default), csv, tsv,
-                           json, or jsonl
+                           json, jsonl, or parquet
   -i, --input <format>     what the file is, if its name and contents don't
                            say: csv, tsv, json, jsonl, or parquet
   -d, --delimiter <char>   what's between a CSV file's fields (default: guessed)
@@ -103,7 +104,7 @@ private function read_options(string[] args): Options {
                 case "-o", "--output":
                     options->output = given;
                 case "-f", "--format":
-                    options->format = one_of(name, given, ["table", "csv", "tsv", "json", "jsonl"]);
+                    options->format = one_of(name, given, ["table", "csv", "tsv", "json", "jsonl", "parquet"]);
                 case "-i", "--input":
                     options->input = one_of(name, given, ["csv", "tsv", "json", "jsonl", "parquet"]);
                 case "-d", "--delimiter":
@@ -177,7 +178,7 @@ function run(string[] args): int {
         Query query = options->query(sql);
         if (options->output != "") {
             if (options->format == "table") {
-                throw new UsageException("--output can't write a table: use csv, tsv, json, or jsonl");
+                throw new UsageException("--output can't write a table: use csv, tsv, json, jsonl, or parquet");
             }
             int rows = query->writeTo(options->output, options->format == "" ? null : options->format);
             errors->write("wrote " + to_string(rows) + (rows == 1 ? " row to " : " rows to ") + options->output + "\n");
