@@ -25,12 +25,12 @@ curl -s https://example.com/data.json | peeq "select id, user.name from - limit 
 Download the program for Linux on x86-64:
 
 ```sh
-curl -fLo peeq https://github.com/qiq-dev/peeq/releases/download/v0.5.0/peeq-0.5.0-x86_64-linux
+curl -fLo peeq https://github.com/qiq-dev/peeq/releases/download/v0.5.1/peeq-0.5.1-x86_64-linux
 chmod +x peeq
 sudo mv peeq /usr/local/bin/
 ```
 
-On arm64, such as AWS Graviton or a 64-bit Raspberry Pi, download `peeq-0.5.0-aarch64-linux` instead. All versions, with their checksums, are on the [releases page](https://github.com/qiq-dev/peeq/releases).
+On arm64, such as AWS Graviton or a 64-bit Raspberry Pi, download `peeq-0.5.1-aarch64-linux` instead. All versions, with their checksums, are on the [releases page](https://github.com/qiq-dev/peeq/releases).
 
 It's a single static executable, so you can also copy it to any other Linux machine of the same architecture.
 

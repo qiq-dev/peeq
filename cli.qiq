@@ -165,7 +165,7 @@ function run(string[] args): int {
             return 0;
         }
         if (options->version) {
-            println("peeq 0.5.0");
+            println("peeq 0.5.1");
             return 0;
         }
         if (len(options->arguments) != 1) {
