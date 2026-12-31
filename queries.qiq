@@ -45,6 +45,17 @@ final class Queries {
         }
     }
 
+    // Works out one of the rows of VALUES.
+    function values(Expr[] values): Answer {
+        Column nothing = Column::allNull(Type::Null);
+        Source[] sources = [Source::ofRows("VALUES", ["\n"], new Batch([nothing], 1))];
+        Select select = new Select();
+        select->from = [new From()];
+        select->items = array_map(values, fn(Expr value) => new Item(value, "value", false));
+        this->replaceAll(select, sources, null);
+        return answer(select, sources, 1);
+    }
+
     // Opens what's in a query's FROM, and replaces the queries inside its
     // expressions with their results.
     function open(Select select, ?Scope scope = null): Source[] {

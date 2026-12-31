@@ -41,12 +41,18 @@ function split_path(string path): (string, string) {
 final class Source {
     // Less than this isn't worth sharing among processes.
     const int SMALL = 4194304;
+    // The names of columns that a CSV or JSON file has besides its own: where
+    // each record starts and ends. Nothing else is likely to have these
+    // names.
+    const string START = "\nstart";
+    const string END = "\nend";
 
     public bool json = false;
-    private bool gzip = false;
-    private ?ParquetFile parquet = null;
-    private byte delimiter = 44;
-    private int size = 0;
+    public bool gzip = false;
+    public ?ParquetFile parquet = null;
+    public byte delimiter = 44;
+    // Where what's to be read ends.
+    public int size = 0;
     public int start = 0;
     // The columns of a CSV file. Others have a shape.
     private Field[] csvFields = [];
@@ -58,7 +64,9 @@ final class Source {
     // start in the middle of the file.
     private bool splits = false;
     // The path of what to query inside a JSON file, or "".
-    private string inside = "";
+    public string inside = "";
+    // Whether that's an array.
+    public bool isArray = false;
     // Where standard input was saved.
     private string saved = "";
 
@@ -118,6 +126,16 @@ final class Source {
         }
         output->close();
         this->path = this->saved;
+    }
+
+    // The file, as the query names it.
+    function file(): string {
+        return this->path;
+    }
+
+    // Whether this is a copy of something that can only be read once.
+    function isCopy(): bool {
+        return this->saved != "";
     }
 
     function close(): void {
@@ -203,6 +221,7 @@ final class Source {
         if (finder->find(explode(this->inside, "."))) {
             this->start = finder->start;
             this->size = finder->end;
+            this->isArray = finder->isArray;
             return;
         }
         this->shape = json_shape(this->window(0), false);
@@ -304,6 +323,9 @@ final class Source {
     // The column a name means, or null if there's none: one with the same
     // name, or else one that differs only in case.
     function find(string[] parts): ?Field {
+        if (parts == [Source::START] || parts == [Source::END]) {
+            return new Field(parts[0], parts, -1, Type::Int);
+        }
         if (this->shaped) {
             ?Shape shape = this->shape;
             foreach (parts as part) {

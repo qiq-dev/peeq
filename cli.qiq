@@ -2,6 +2,7 @@
 import QueryException from "./errors";
 import Query, arrays, Rows, ColumnInfo from "./peeq";
 import split_path from "./source";
+import is_change from "./parser";
 import File, file_exists from "std/file";
 import preg_test from "std/regex";
 
@@ -15,6 +16,12 @@ Runs SQL on CSV, JSON, and Parquet files:
   peeq "select name, total from users.csv u join orders.json o on o.user_id = u.id"
   peeq "select name from users.csv where age > (select avg(age) from users.csv)"
   peeq "select b.title, c.title from data.json:books b, unnest(b.chapters) c"
+
+INSERT, UPDATE, and DELETE change the file itself:
+
+  peeq "insert into users.csv (name, age) values ('Ada', 36)"
+  peeq "update users.csv set age = 37 where name = 'Ada'"
+  peeq "delete from data.json:users where age is null"
 
 With just a file, shows its columns and first rows. A CSV or JSON file
 can be gzipped, and - is standard input. For an array inside a JSON object, put its name after
@@ -177,6 +184,16 @@ function run(string[] args): int {
             throw new QueryException(sql + ": no such file");
         }
         Query query = options->query(sql);
+        if (!names_file(options->arguments[0]) && is_change(sql)) {
+            if (options->output != "" || options->format != "") {
+                throw new UsageException("--output and --format are for queries, and this changes a file");
+            }
+            int rows = query->execute();
+            string word = strtolower(trim(sql)[:6]);
+            errors->write(to_string(rows) + (rows == 1 ? " row " : " rows ") + word
+                + (word == "insert" ? "ed" : "d") + "\n");
+            return 0;
+        }
         if (options->output != "") {
             if (options->format == "table") {
                 throw new UsageException("--output can't write a table: use csv, tsv, json, jsonl, or parquet");

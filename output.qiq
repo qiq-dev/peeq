@@ -1,6 +1,7 @@
 // Writes results as CSV, JSON, or a table. Parquet is in store.qiq.
 import QueryException from "./errors";
 import Column, Type, Batch from "./column";
+import Layout from "./layout";
 import csv_format from "std/csv";
 import path_extension from "std/file";
 
@@ -37,8 +38,10 @@ enum Format: string {
 // what's wanted.
 final class Writer {
     private string[] keys;
-    // For Parquet, the columns whose dates have to stay text.
-    public bool[] asText = [];
+    // For Parquet, how to lay out the columns, if that's known already.
+    public Layout[] layouts = [];
+    // Whether they're what the file must have.
+    public bool strict = false;
 
     function __construct(public Format format, private string[] names) {
         this->keys = array_map(names, fn(string name) => json_encode(name) + ":");

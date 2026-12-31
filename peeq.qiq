@@ -11,7 +11,8 @@
 import QueryException from "./errors";
 import Column, Type, Batch from "./column";
 import Value, Select from "./syntax";
-import parse from "./parser";
+import parse, parse_change from "./parser";
+import Changer from "./change";
 import Source, ReadOptions, close_sources from "./source";
 import Field from "./reader";
 import Queries from "./queries";
@@ -29,6 +30,11 @@ function query(string sql): Rows {
 // with: .csv, .tsv, .json, .jsonl, or .parquet. Returns how many rows there are.
 function export(string sql, string path): int {
     return new Query(sql)->writeTo(path);
+}
+
+// Runs an INSERT, UPDATE, or DELETE, and returns how many rows it's about.
+function execute(string sql): int {
+    return new Query(sql)->execute();
 }
 
 // A file's columns, in order. This looks only at the start of the file, so
@@ -140,6 +146,13 @@ final class Query {
         } finally {
             close_sources(sources);
         }
+    }
+
+    // Runs an INSERT, UPDATE, or DELETE, and returns how many rows were
+    // inserted, updated, or deleted. If it can't be done, the file stays as
+    // it was.
+    function execute(): int {
+        return new Changer(parse_change(this->sql, this->values), this->options, this->jobCount())->run();
     }
 
     // Runs the query and writes its rows to a file, in `format` ("csv",

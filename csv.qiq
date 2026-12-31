@@ -21,7 +21,9 @@ final class CsvReader extends Reader {
         parent::__construct(window, fields, end);
         this->wanted = array_repeat(-1, width);
         foreach (fields as index => field) {
-            this->wanted[field->position] = index;
+            if (field->position >= 0) {
+                this->wanted[field->position] = index;
+            }
         }
         this->cached = array_repeat("", CsvReader::CACHE);
         this->moved();

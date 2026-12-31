@@ -50,12 +50,25 @@ abstract class Reader extends BatchReader {
     const int END = 9223372036854775807;
 
     protected Column[] columns = [];
+    // Which of the fields are where a record starts and ends, or -1.
+    private int startField = -1;
+    private int endField = -1;
     private int at = 0;
     private bool done = false;
 
     // Reads from the start of the window up to the first record at or after
     // `end`.
-    function __construct(protected Window window, protected Field[] fields, private int end) {}
+    function __construct(protected Window window, protected Field[] fields, private int end) {
+        foreach (fields as index => field) {
+            if (field->position < 0) {
+                if (field->name == "\nstart") {
+                    this->startField = index;
+                } else {
+                    this->endField = index;
+                }
+            }
+        }
+    }
 
     // Moves from data[at] to the start of the next record, or to the end of
     // the data.
@@ -92,6 +105,14 @@ abstract class Reader extends BatchReader {
                 continue;
             }
             this->at = next;
+            if (this->startField >= 0) {
+                this->columns[this->startField]->ints[row] = this->position;
+                this->columns[this->startField]->nulls[row] = false;
+            }
+            if (this->endField >= 0) {
+                this->columns[this->endField]->ints[row] = this->window->base + next;
+                this->columns[this->endField]->nulls[row] = false;
+            }
             row++;
         }
         if (row == 0) {

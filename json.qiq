@@ -1,6 +1,6 @@
 // Reads JSON: objects one after another, on lines of their own (JSON Lines)
 // or in an array.
-import RecordException from "./errors";
+import RecordException, QueryException from "./errors";
 import Column, Type, common_type from "./column";
 import Window from "./window";
 import Reader, Field, NewKeyException, text_of, type_of, int_of, double_of from "./reader";
@@ -508,6 +508,7 @@ final class JsonFinder {
     // of an object.
     public int start = 0;
     public int end = 0;
+    public bool isArray = false;
     private int at = 0;
 
     function __construct(private Window window) {}
@@ -527,6 +528,7 @@ final class JsonFinder {
         if (first != 91 && first != 123) {
             return false;
         }
+        this->isArray = first == 91;
         this->start = this->position() + (first == 91 ? 1 : 0);
         this->skipValue();
         this->end = this->position() - (first == 91 ? 1 : 0);
@@ -659,6 +661,51 @@ final class JsonFinder {
             this->at++;
         }
     }
+}
+
+// Sets the value that some keys lead to in an object, which must be valid,
+// and returns the object. Everything else in it stays as it was.
+function set_key(byte[] object, string[] path, byte[] value): byte[] {
+    int at = skip_space(object, skip_space(object, 0) + 1);
+    // Where the value is, if it's there: the last one, if there are more.
+    int from = -1;
+    int to = -1;
+    // Where another key can go.
+    int last = at;
+    bool empty = true;
+    while (at < len(object) && object[at] == 34) {
+        empty = false;
+        int close = string_end(object, at);
+        string name = has_escape(object, at, close) ? read_string(text_of(object, at, close + 1))
+            : text_of(object, at + 1, close);
+        at = skip_space(object, skip_space(object, close + 1) + 1);
+        last = value_end(object, at);
+        if (name == path[0]) {
+            from = at;
+            to = last;
+        }
+        at = skip_space(object, last);
+        if (at < len(object) && object[at] == 44) {
+            at = skip_space(object, at + 1);
+        }
+    }
+    byte[] result = object[:];
+    byte[] inner = value;
+    if (len(path) > 1) {
+        bool isObject = from >= 0 && object[from] == 123;
+        if (from >= 0 && !isObject && object[from] != 110) {
+            throw new QueryException("can't set " + implode(path, ".") + " where " + path[0] + " isn't an object");
+        }
+        inner = set_key(isObject ? object[from : to]: [123, 125], path[1:], value);
+    }
+    if (from >= 0) {
+        array_splice(result, from, to - from, inner);
+        return result;
+    }
+    byte[] added = string_to_bytes((empty ? "" : ",") + json_encode(path[0]) + ":");
+    array_splice(added, len(added), 0, inner);
+    array_splice(result, last, 0, added);
+    return result;
 }
 
 // Takes apart a row's array for UNNEST: adds each element to `records` as

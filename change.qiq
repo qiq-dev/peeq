@@ -1,0 +1,633 @@
+// INSERT, UPDATE, and DELETE. In a CSV or JSON file, only the records that
+// change are written anew: every other byte stays as it is. A Parquet file
+// is written again as a whole. Either way, a new file takes the old one's
+// place once it's finished, so if anything goes wrong, nothing has changed.
+import QueryException from "./errors";
+import Column, Type, Batch from "./column";
+import Change, ChangeKind, Select, From, Item, Expr, Value from "./syntax";
+import Source, ReadOptions, close_sources, split_path from "./source";
+import Field from "./reader";
+import Queries from "./queries";
+import Answer, answer, rewrite_parquet from "./engine";
+import ParquetFile, layouts_of from "./schema";
+import Layout from "./layout";
+import set_key from "./json";
+import csv_format from "std/csv";
+import File, realpath, copy, rename, unlink, dirname, basename, path_join, path_extension, file_exists, filesize,
+    filemtime from "std/file";
+import getpid from "std/os";
+import min from "std/math";
+
+final class Changer {
+    private Queries queries;
+
+    function __construct(private Change change, private ReadOptions options, private int jobs) {
+        this->queries = new Queries(options, jobs);
+    }
+
+    // Makes the change, and returns how many rows it's about.
+    function run(): int {
+        string path = this->change->target->path;
+        Source source = new Source(path, path, this->options);
+        try {
+            if (source->isCopy()) {
+                throw new QueryException(source->name + " can only be read, not changed");
+            }
+            if (source->gzip) {
+                throw new QueryException(source->name + ": a gzipped file can't be changed: unpack it first, or write "
+                    + "a new file from a SELECT");
+            }
+            ?ParquetFile parquet = source->parquet;
+            string file = realpath(split_path(path)[0]);
+            if (parquet != null) {
+                return this->inParquet(source, parquet, file);
+            }
+            switch (this->change->kind) {
+                case ChangeKind::Insert:
+                    return this->insert(source, file);
+                default:
+                    return this->edit(source, file);
+            }
+        } finally {
+            source->close();
+        }
+    }
+
+    // Writes a new file, and puts it in the old one's place.
+    private function replace(string path, function(File): void write): void {
+        int size = filesize(path);
+        int time = filemtime(path);
+        string unfinished = path_join(dirname(path), "." + basename(path) + ".peeq-" + to_string(getpid()));
+        ?File file = null;
+        try {
+            // Copying it keeps its permissions.
+            copy(path, unfinished);
+            File output = File::open(unfinished, "w");
+            file = output;
+            write(output);
+            output->close();
+            if (filesize(path) != size || filemtime(path) != time) {
+                throw new QueryException(path
+                    + " was changed by something else at the same time, so it's left as it is");
+            }
+            rename(unfinished, path);
+        } finally {
+            file?->close();
+            if (file_exists(unfinished)) {
+                unlink(unfinished);
+            }
+        }
+    }
+
+    // A query on the file, for the rows that WHERE finds.
+    private function found(Item[] items): Select {
+        Select select = new Select();
+        select->items = items;
+        select->from = [this->change->target];
+        select->where = this->change->where;
+        return select;
+    }
+
+    private function answerTo(Select select): Answer {
+        Source[] sources = this->queries->open(select);
+        try {
+            return answer(select, sources, this->jobs);
+        } finally {
+            close_sources(sources);
+        }
+    }
+
+    // The columns that are named, which have to be there and be different.
+    private function named(Source source, string[][] names): Field[] {
+        Field[] fields = [];
+        foreach (names as name) {
+            ?Field field = source->find(name);
+            if (field == null && source->lookFurther()) {
+                field = source->find(name);
+            }
+            if (field == null) {
+                throw new QueryException(source->name + " has no column '" + implode(name, ".")
+                    + "'; its columns are: " + implode(array_map(source->columns(), fn(Field one) => one->name), ", "));
+            }
+            foreach (fields as other) {
+                int common = min(len(other->path), len(field->path));
+                if (source->json || source->parquet != null ? other->path[ : common] == field->path[:common]
+                    : other->position == field->position) {
+                    throw new QueryException("the column '" + field->name + "' is set twice");
+                }
+            }
+            fields[] = field;
+        }
+        return fields;
+    }
+
+    // UPDATE and DELETE.
+    private function edit(Source source, string file): int {
+        bool deletes = this->change->kind == ChangeKind::Delete;
+        if (deletes && source->inside != "" && !source->isArray) {
+            throw new QueryException("'" + source->inside + "' in " + source->file()
+                + " is an object, not an array of rows to delete");
+        }
+        Field[] fields = this->named(source, this->change->columns);
+        Item[] items = [new Item(Expr::Name([Source::START]), "start", false),
+            new Item(Expr::Name([Source::END]), "end", false)];
+        foreach (this->change->values as value) {
+            items[] = new Item(value, "value", false);
+        }
+        Batch found = this->answerTo(this->found(items))->rows;
+        if (found->size == 0) {
+            return 0;
+        }
+        Column[] values = found->columns[2:];
+        this->replace(file, function(File output): void {
+            Splicer splicer = new Splicer(File::open(file), output);
+            for (int row = 0; row < found->size; row++) {
+                splicer->copyTo(found->columns[0]->ints[row]);
+                byte[] record = splicer->take(found->columns[1]->ints[row]);
+                if (deletes) {
+                    if (source->json) {
+                        splicer->closeGap();
+                    }
+                } else if (source->json) {
+                    foreach (fields as index => field) {
+                        record = set_key(record, field->path, string_to_bytes(values[index]->json(row)));
+                    }
+                    splicer->write(record);
+                } else {
+                    map[int, string] changed = {};
+                    foreach (fields as index => field) {
+                        changed[field->position] = values[index]->text(row);
+                    }
+                    splicer->write(set_fields(record, source->delimiter, changed));
+                }
+            }
+            splicer->finish();
+        });
+        return found->size;
+    }
+
+    // The rows to insert, each with a value for each of the columns.
+    private function rows(int width): Answer[] {
+        Answer[] rows = [];
+        ?Select select = this->change->select;
+        if (select != null) {
+            rows[] = this->answerTo(select);
+        }
+        foreach (this->change->rows as values) {
+            rows[] = this->queries->values(values);
+        }
+        foreach (rows as answer) {
+            if (len(answer->names) != width) {
+                throw new QueryException(f"INSERT has {len(answer->names)} value(s) for {width} column(s)");
+            }
+        }
+        return rows;
+    }
+
+    private function insert(Source source, string file): int {
+        string[][] names = this->change->columns;
+        if (source->json) {
+            // Rows have all the keys that any of the others do.
+            source->lookFurther();
+        }
+        Field[] fields = [];
+        if (source->json && len(source->columns()) == 0) {
+            if (len(names) == 0) {
+                throw new QueryException(source->name + " has no rows yet, so say what the columns are: INSERT INTO "
+                    + "file (name, ...) ...");
+            }
+            fields = array_map(names, fn(string[] name) => new Field(implode(name, "."), name, 0, Type::Null));
+        } else {
+            fields = len(names) == 0 ? source->columns() : this->named(source, names);
+        }
+        Answer[] answers = this->rows(len(fields));
+        int count = 0;
+        foreach (answers as answer) {
+            count += answer->rows->size;
+        }
+        if (source->json) {
+            this->insertJson(source, file, fields, answers, count);
+            return count;
+        }
+        if (count == 0) {
+            return 0;
+        }
+        int width = len(source->columns());
+        this->replace(file, function(File output): void {
+            Splicer splicer = new Splicer(File::open(file), output);
+            splicer->copyTo(filesize(file));
+            splicer->endLine();
+            string end = splicer->lineBreak;
+            foreach (answers as answer) {
+                for (int row = 0; row < answer->rows->size; row++) {
+                    string[] record = array_repeat("", width);
+                    foreach (fields as index => field) {
+                        record[field->position] = answer->rows->columns[index]->text(row);
+                    }
+                    splicer->write(string_to_bytes(csv_format([record], delimiter_of(source))[:-1] + end));
+                }
+            }
+            splicer->finish();
+        });
+        return count;
+    }
+
+    private function insertJson(Source source, string file, Field[] fields, Answer[] answers, int count): void {
+        int size = filesize(file);
+        // Where to put the rows: before the ] of an array, or at the end.
+        int at = source->inside == "" ? size : source->size;
+        bool isArray = source->isArray;
+        string between = "\n";
+        string before = "";
+        string after = "";
+        // Where the spaces in an empty array end.
+        int gap = 0;
+        if (source->inside != "") {
+            if (!isArray) {
+                throw new QueryException("'" + source->inside + "' in " + source->file()
+                    + " is an object, not an array of rows");
+            }
+        } else {
+            int first = next_byte(file, source->start);
+            isArray = first >= 0 && byte_at(file, first) == 91;
+            if (isArray) {
+                at = last_byte(file, size);
+                if (at < 0 || byte_at(file, at) != 93) {
+                    throw new QueryException(source->file() + ": the array in it has no end");
+                }
+            } else if (first >= 0 && strtolower(path_extension(file)) == ".json"
+                && this->answerTo(count_rows(this->change->target))->rows->columns[0]->ints[0] == 1) {
+                throw new QueryException(source->file()
+                    + " is one object, not an array of rows; to add to an array inside it, "
+                    + "name that after the file, as in data.json:users");
+            } else if (first < 0 && strtolower(path_extension(file)) == ".json") {
+                before = "[\n";
+                between = ",\n";
+                after = "\n]\n";
+            } else {
+                after = "\n";
+            }
+        }
+        if (isArray) {
+            int last = last_byte(file, at);
+            between = ",\n";
+            if (byte_at(file, last) == 91) {
+                before = "\n";
+                after = "\n";
+                gap = at;
+            } else {
+                // Put between rows what's before the first one.
+                int first = next_byte(file, source->inside == "" ? next_byte(file, source->start) + 1 : source->start);
+                byte[] space = read_part(file, first, first);
+                int from = first;
+                while (from > 0 && is_space(byte_at(file, from - 1))) {
+                    from--;
+                }
+                space = read_part(file, from, first);
+                between = "," + bytes_to_string(space);
+                before = between;
+            }
+            at = last + 1;
+        }
+        if (count == 0) {
+            return;
+        }
+        this->replace(file, function(File output): void {
+            Splicer splicer = new Splicer(File::open(file), output);
+            splicer->copyTo(at);
+            splicer->take(gap);
+            if (!isArray) {
+                splicer->endLine();
+            }
+            splicer->write(string_to_bytes(before));
+            bool first = true;
+            foreach (answers as answer) {
+                for (int row = 0; row < answer->rows->size; row++) {
+                    byte[] record = [123, 125];
+                    foreach (fields as index => field) {
+                        record = set_key(record, field->path, string_to_bytes(answer->rows->columns[index]->json(row)));
+                    }
+                    if (!first) {
+                        splicer->write(string_to_bytes(between));
+                    }
+                    first = false;
+                    splicer->write(record);
+                }
+            }
+            splicer->write(string_to_bytes(after));
+            splicer->finish();
+        });
+    }
+
+    private function inParquet(Source source, ParquetFile parquet, string file): int {
+        Layout[] layouts = layouts_of(parquet);
+        Field[] all = source->columns();
+        Field[] fields = this->named(source, this->change->columns);
+        Select select = new Select();
+        select->from = [this->change->target];
+        select->items = array_map(all, fn(Field field) => new Item(Expr::Name([field->name]), field->name, false));
+        Batch more = Batch::empty(array_map(all, fn(Field field) => field->type));
+        int count = 0;
+        if (this->change->kind == ChangeKind::Insert) {
+            if (len(fields) == 0) {
+                fields = all;
+            }
+            if (array_any(fields, fn(Field field) => len(field->path) > 1)) {
+                throw new QueryException("INSERT can't set part of a struct in a Parquet file");
+            }
+            foreach (this->rows(len(fields)) as answer) {
+                more->append(this->aligned(all, fields, answer->rows));
+            }
+            count = more->size;
+        } else {
+            count = this->answerTo(this->found([new Item(Expr::Call("count", [Expr::Star], false), "n", false)]))
+                ->rows->columns[0]->ints[0];
+            Expr where = this->change->where ?? Expr::Literal(Value::Bool(true));
+            if (this->change->kind == ChangeKind::Delete) {
+                select->where = Expr::When([where], [Expr::Literal(Value::Bool(false))],
+                    Expr::Literal(Value::Bool(true)));
+            }
+            foreach (fields as index => field) {
+                if (len(field->path) > 1) {
+                    throw new QueryException("UPDATE can't set part of a struct in a Parquet file");
+                }
+                foreach (all as place => column) {
+                    if (column->name == field->name) {
+                        select->items[place]->value = Expr::When([where], [this->change->values[index]],
+                            Expr::Name([column->name]));
+                    }
+                }
+            }
+        }
+        if (count == 0) {
+            return 0;
+        }
+        this->replace(file, function(File output): void {
+            Source[] sources = this->queries->open(select);
+            try {
+                rewrite_parquet(select, sources, this->jobs, more, layouts, output);
+            } finally {
+                close_sources(sources);
+            }
+        });
+        return count;
+    }
+
+    // Rows with all of a Parquet file's columns, and of their types.
+    private function aligned(Field[] all, Field[] given, Batch rows): Batch {
+        Column[] columns = [];
+        foreach (all as field) {
+            Column column = Column::allNull(field->type);
+            foreach (given as index => one) {
+                if (one->name == field->name) {
+                    column = as_type(rows->columns[index], field, rows->size);
+                }
+            }
+            columns[] = column;
+        }
+        return new Batch(columns, rows->size);
+    }
+}
+
+private function as_type(Column from, Field field, int size): Column {
+    if (from->type == field->type) {
+        return from;
+    }
+    if (from->type == Type::Null) {
+        return Column::allNull(field->type);
+    }
+    Column to = new Column(field->type);
+    to->size = size;
+    to->nulls = from->nulls;
+    if (from->type == Type::Int && field->type == Type::Double) {
+        to->doubles = array_map(from->ints, fn(int value) => to_double(value));
+    } else if (from->type == Type::Text && field->type == Type::Json) {
+        // Such as '["a", "b"]' for a list.
+        to->texts = from->texts;
+    } else {
+        throw new QueryException(f"the column '{field->name}' is {field->type->value}, not {from->type->value}");
+    }
+    return to;
+}
+
+private function count_rows(From from): Select {
+    Select select = new Select();
+    select->from = [from];
+    select->items = [new Item(Expr::Call("count", [Expr::Star], false), "n", false)];
+    return select;
+}
+
+private function delimiter_of(Source source): string {
+    return bytes_to_string([source->delimiter]);
+}
+
+private function is_space(int next): bool {
+    return next == 32 || next == 10 || next == 13 || next == 9;
+}
+
+private function read_part(string path, int from, int to): byte[] {
+    File file = File::open(path);
+    file->seek(from);
+    byte[] data = to > from ? file->read(to - from) : [];
+    file->close();
+    return data;
+}
+
+private function byte_at(string path, int at): int {
+    return to_int(read_part(path, at, at + 1)[0]);
+}
+
+// Where the first byte from `at` on is that isn't a space, or -1.
+private function next_byte(string path, int at): int {
+    while (true) {
+        byte[] data = read_part(path, at, at + 4096);
+        if (len(data) == 0) {
+            return -1;
+        }
+        foreach (data as index => b) {
+            if (!is_space(to_int(b))) {
+                return at + index;
+            }
+        }
+        at += len(data);
+    }
+}
+
+// Where the last byte before `end` is that isn't a space, or -1.
+private function last_byte(string path, int end): int {
+    while (end > 0) {
+        int from = end > 4096 ? end - 4096 : 0;
+        byte[] data = read_part(path, from, end);
+        for (int index = len(data) - 1; index >= 0; index--) {
+            if (!is_space(to_int(data[index]))) {
+                return from + index;
+            }
+        }
+        end = from;
+    }
+    return -1;
+}
+
+// Replaces some fields of a CSV record, by their numbers. The rest of it
+// stays as it is.
+private function set_fields(byte[] record, byte delimiter, map[int, string] changed): byte[] {
+    byte[] result = [];
+    int size = len(record);
+    int at = 0;
+    int field = 0;
+    int width = 0;
+    while (true) {
+        int start = at;
+        if (at < size && record[at] == 34) {
+            at++;
+            while (at < size && (record[at] != 34 || (at + 1 < size && record[at + 1] == 34))) {
+                at += record[at] == 34 ? 2 : 1;
+            }
+            at++;
+        }
+        while (at < size && record[at] != delimiter && record[at] != 10) {
+            at++;
+        }
+        bool last = at >= size || record[at] == 10;
+        int end = min(at, size);
+        if (last && end > start && at < size && record[end - 1] == 13) {
+            end--;
+        }
+        width++;
+        if (map_key_exists(changed, field)) {
+            string text = changed[field];
+            string written = csv_format([[text, ""]], bytes_to_string([delimiter]))[:-2];
+            // A blank line wouldn't be a record.
+            append(result, string_to_bytes(text == "" && last && width == 1 ? "\"\"" : written));
+        } else {
+            append(result, record[start:end]);
+        }
+        if (last) {
+            append(result, record[end:]);
+            return result;
+        }
+        result[] = delimiter;
+        at++;
+        field++;
+    }
+}
+
+private function append(byte[] to, byte[] more): void {
+    array_splice(to, len(to), 0, more);
+}
+
+// Copies a file, except for the parts that are replaced.
+private final class Splicer {
+    const int CHUNK = 1048576;
+    // How much of what's written can be taken back.
+    const int KEPT = 4096;
+
+    // What the file's first line ends with.
+    public string lineBreak = "\n";
+    private byte[] data = [];
+    // Where data[0] is in the file, and what's next in the data.
+    private int base = 0;
+    private int at = 0;
+    private byte[] waiting = [];
+
+    function __construct(private File input, private File output) {
+        this->fill();
+        int line = array_search(this->data, to_byte(10));
+        if (line > 0 && this->data[line - 1] == 13) {
+            this->lineBreak = "\r\n";
+        }
+    }
+
+    // Reads on once all the data is used. False at the end of the file.
+    private function fill(): bool {
+        if (this->at < len(this->data)) {
+            return true;
+        }
+        this->base += len(this->data);
+        this->at = 0;
+        this->data = this->input->read(Splicer::CHUNK);
+        return len(this->data) > 0;
+    }
+
+    function write(byte[] bytes): void {
+        append(this->waiting, bytes);
+        int size = len(this->waiting);
+        if (size > Splicer::CHUNK) {
+            this->output->writeBytes(this->waiting[:size - Splicer::KEPT]);
+            this->waiting = this->waiting[size - Splicer::KEPT:];
+        }
+    }
+
+    // Copies up to a place in the file.
+    function copyTo(int end): void {
+        while (this->base + this->at < end && this->fill()) {
+            int to = min(len(this->data), end - this->base);
+            this->write(this->data[this->at:to]);
+            this->at = to;
+        }
+    }
+
+    // Reads up to a place in the file, without copying it.
+    function take(int end): byte[] {
+        byte[] taken = [];
+        while (this->base + this->at < end && this->fill()) {
+            int to = min(len(this->data), end - this->base);
+            append(taken, this->data[this->at:to]);
+            this->at = to;
+        }
+        return taken;
+    }
+
+    private function spaces(): byte[] {
+        byte[] spaces = [];
+        while (this->fill() && is_space(to_int(this->data[this->at]))) {
+            spaces[] = this->data[this->at];
+            this->at++;
+        }
+        return spaces;
+    }
+
+    // Deals with what was around an object that's left out: the comma after
+    // it, or before it if it was the last of an array, or its line break.
+    function closeGap(): void {
+        byte[] spaces = this->spaces();
+        int next = this->fill() ? to_int(this->data[this->at]) : -1;
+        if (next == 44) {
+            this->at++;
+            this->spaces();
+            return;
+        }
+        if (next == 93) {
+            int size = len(this->waiting);
+            while (size > 0 && is_space(to_int(this->waiting[size - 1]))) {
+                size--;
+            }
+            if (size > 0 && this->waiting[size - 1] == 44) {
+                this->waiting = this->waiting[:size - 1];
+            }
+            this->write(spaces);
+            return;
+        }
+        int line = array_search(spaces, to_byte(10));
+        this->write(spaces[line + 1:]);
+    }
+
+    // Makes sure that what follows starts on a new line.
+    function endLine(): void {
+        int size = len(this->waiting);
+        if (size > 0 && this->waiting[size - 1] != 10) {
+            this->write(string_to_bytes(this->lineBreak));
+        }
+    }
+
+    // Copies the rest.
+    function finish(): void {
+        while (this->fill()) {
+            this->write(this->data[this->at:]);
+            this->at = len(this->data);
+        }
+        this->output->writeBytes(this->waiting);
+        this->waiting = [];
+        this->input->close();
+    }
+}

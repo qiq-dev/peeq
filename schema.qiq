@@ -2,6 +2,7 @@
 import QueryException from "./errors";
 import Type from "./column";
 import Shape from "./json";
+import Layout, Stored from "./layout";
 import Thrift from "./thrift";
 import little_endian from "./encodings";
 import File, filesize from "std/file";
@@ -60,6 +61,8 @@ final class Node {
     // many units there are in a second.
     public int scale = 0;
     public int unit = 1;
+    // Whether times are in UTC, rather than of no time zone in particular.
+    public bool utc = false;
     public Node[] inside = [];
     public bool isMap = false;
     // What a list's elements are.
@@ -315,6 +318,7 @@ final class ParquetFile {
                 } else if (older == 9 || older == 10 || logical?->field(8) != null) {
                     node->kind = Kind::Timestamp;
                     node->unit = unit_of(logical?->field(8), older == 9);
+                    node->utc = (logical?->field(8)?->int(1, 0) ?? 1) == 1;
                 }
             case 3:
                 node->kind = Kind::Timestamp;
@@ -343,6 +347,76 @@ final class ParquetFile {
             }
         }
     }
+}
+
+// How to write a file's columns so that they stay what they are. Throws if
+// some of them can't.
+function layouts_of(ParquetFile file): Layout[] {
+    return array_map(file->root->inside, fn(Node node) => layout_of(file, node, node->name));
+}
+
+private function layout_of(ParquetFile file, Node node, string name): Layout {
+    Layout layout = new Layout();
+    string kind = "";
+    ?Node element = node->element;
+    if (element != null && !element->repeated) {
+        layout->kind = Stored::List;
+        layout->inside = [layout_of(file, element, name)];
+        return layout;
+    }
+    switch (node->kind) {
+        case Kind::Group:
+            if (node->isMap) {
+                kind = "a map";
+            } else if (element != null || node->repeated) {
+                kind = "a list of an older kind";
+            } else if (len(node->inside) > Layout::KEYS) {
+                kind = "a struct with very many columns";
+            } else {
+                layout->kind = Stored::Struct;
+                foreach (node->inside as inside) {
+                    layout->names[] = inside->name;
+                    layout->inside[] = layout_of(file, inside, name + "." + inside->name);
+                }
+            }
+        case Kind::Bool:
+            layout->kind = Stored::Bool;
+        case Kind::Int, Kind::Unsigned:
+            layout->kind = Stored::Int;
+        case Kind::Double:
+            layout->kind = Stored::Double;
+        case Kind::Text:
+            layout->kind = Stored::Text;
+        case Kind::Json:
+            layout->kind = Stored::Json;
+        case Kind::Date:
+            layout->kind = Stored::Date;
+        case Kind::Timestamp:
+            layout->kind = Stored::Timestamp;
+            kind = node->storage == 3 || node->unit > 1000000 ? "a timestamp with nanoseconds"
+                : node->utc ? "a timestamp with a time zone" : "";
+        case Kind::Decimal:
+            kind = "a decimal";
+        case Kind::Time:
+            kind = "a time";
+        case Kind::Uuid:
+            kind = "a UUID";
+        case Kind::Half:
+            kind = "a 16-bit float";
+        case Kind::Huge:
+            kind = "an unsigned 64-bit int";
+        default:
+            kind = "binary";
+    }
+    if (node->repeated) {
+        kind = "a list of an older kind";
+    }
+    if (kind != "") {
+        throw new QueryException(file->name
+            + f" can't be changed, as '{name}' is {kind}, which wouldn't stay exactly as it is. "
+            + "Write a new file from a SELECT instead");
+    }
+    return layout;
 }
 
 // How many of a time's units there are in a second.

@@ -62,7 +62,7 @@ peeq reads CSV, TSV, JSON (an array of objects), and JSON Lines, gzipped or not,
 Written Parquet files are compressed with Snappy, and have the statistics that let `WHERE` skip parts of them.
 
 - A text column is stored as dates if all its values are written `2026-12-31`, or as timestamps if they're all written `2026-12-31 10:00:00`, with or without a fraction. They read back as the same text. To keep one as text, add something to it: `day || ' ' as day`.
-- Objects and arrays are stored as JSON text, not as structs and lists.
+- Objects are stored as structs and arrays as lists, so other tools can query inside them. A key that only some of the objects have is null in the others. Where values have nothing in common, such as an object in one row and a number in another, or objects have more than 200 different keys, they're stored as JSON text. To store all of a column that way, use `cast(data as text) as data`.
 
 ## SQL
 
@@ -153,9 +153,27 @@ where place <= 3
 
 The rows are kept in memory, and only one process works on them.
 
+### Changing files
+
+```sql
+insert into users.csv (name, age) values ('Ada', 36), ('Bo', 41)
+insert into users.csv select name, age from new.json
+update users.csv set age = age + 1, country = 'GB' where name = 'Ada'
+delete from users.csv where age is null
+```
+
+These change the file itself, and there's no undo. Without `WHERE`, `UPDATE` and `DELETE` go for every row. To see first which rows those are, run a `SELECT` with the same `WHERE`.
+
+- **CSV and JSON:** only the records and values that change are written anew. Everything else keeps its exact bytes, such as `1.50`, quotes, spaces, and line breaks. In JSON, `set user.name = 'Ada'` sets a key inside an object, and `data.json:users` changes an array inside a file.
+- **Parquet:** the file is written again, with the same columns and types, except that ints and floats of fewer bits become 64-bit. A file with columns that peeq can't write back exactly, such as decimals, maps, or times with a time zone, isn't changed: you get an error instead. A list or struct can be inserted as JSON: `values ('["a", "b"]')`.
+- A new file takes the old one's place once it's complete, so if something goes wrong, the old one is still there. That takes as much free disk space as the file.
+- Two changes to a file at the same time aren't kept apart: one may be lost.
+- The columns have to exist already. To add one, write a new file: `peeq "select *, 0 as score from users.csv" -o users.csv`.
+- Gzipped files and standard input can't be changed.
+
 ### Not yet
 
-It doesn't do `UNION`, and it can't change a file with `INSERT`, `UPDATE`, or `DELETE`.
+It doesn't do `UNION`, `RIGHT JOIN`, or `FULL JOIN`.
 
 ## Options
 
@@ -207,6 +225,12 @@ int written = new Query("select * from 'users.csv' where country = ? and age > ?
     ->bindString(country)
     ->bindInt(30)
     ->writeTo("found.json");
+```
+
+`execute` runs an `INSERT`, `UPDATE`, or `DELETE`, and returns how many rows it's about:
+
+```qiq
+int deleted = new Query("delete from 'users.csv' where name = ?")->bindString(name)->execute();
 ```
 
 `Query` also has `format`, `delimiter`, `noHeader`, and `jobs`, for the options above. `export(sql, path)` is short for `new Query(sql)->writeTo(path)`, and `describe(path)` lists a file's columns.

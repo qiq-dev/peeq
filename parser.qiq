@@ -1,14 +1,24 @@
-// Parses a SELECT statement.
+// Parses SQL.
 import QueryException from "./errors";
 import Type from "./column";
 import Lexer, Token, TokenKind from "./lexer";
-import Select, From, Item, Order, Expr, Value, Common from "./syntax";
+import Select, From, Item, Order, Expr, Value, Common, Change, ChangeKind from "./syntax";
 import LookupKind from "./lookup";
 import Frame, Bound, is_window_function from "./over";
 
 // `parameters` are the values of the query's ? placeholders, in order.
 function parse(string sql, Value[] parameters = []): Select {
     return new Parser(sql, parameters)->select();
+}
+
+// Whether some SQL is an INSERT, UPDATE, or DELETE.
+function is_change(string sql): bool {
+    Token first = new Lexer(sql)->tokens()[0];
+    return first->isWord("insert") || first->isWord("update") || first->isWord("delete");
+}
+
+function parse_change(string sql, Value[] parameters = []): Change {
+    return new Parser(sql, parameters)->change();
 }
 
 private final class Parser {
@@ -26,6 +36,11 @@ private final class Parser {
     // The whole query.
     function select(): Select {
         Select select = this->query();
+        this->end();
+        return select;
+    }
+
+    private function end(): void {
         this->takeSymbol(";");
         if (this->peek()->kind != TokenKind::End) {
             this->fail("the end of the query");
@@ -33,13 +48,101 @@ private final class Parser {
         if (this->used < len(this->parameters)) {
             throw new QueryException(f"the query has {this->used} ? placeholder(s), but {len(this->parameters)} value(s) were given");
         }
-        return select;
+    }
+
+    function change(): Change {
+        Change change = new Change(ChangeKind::Delete);
+        if (this->takeWord("insert")) {
+            change = new Change(ChangeKind::Insert);
+            this->expectWord("into");
+            this->target(change);
+            if (this->takeSymbol("(")) {
+                while (true) {
+                    change->columns[] = this->settable();
+                    if (!this->takeSymbol(",")) {
+                        break;
+                    }
+                }
+                this->expectSymbol(")");
+            }
+            if (this->atQuery()) {
+                change->select = this->query();
+            } else {
+                this->expectWord("values");
+                while (true) {
+                    this->expectSymbol("(");
+                    change->rows[] = this->list();
+                    this->expectSymbol(")");
+                    if (!this->takeSymbol(",")) {
+                        break;
+                    }
+                }
+            }
+            this->end();
+            return change;
+        }
+        if (this->takeWord("update")) {
+            change = new Change(ChangeKind::Update);
+            this->target(change);
+            if (!this->peek()->isWord("set")) {
+                this->alias(change);
+            }
+            this->expectWord("set");
+            while (true) {
+                change->columns[] = this->settable();
+                this->expectSymbol("=");
+                change->values[] = this->expression();
+                if (!this->takeSymbol(",")) {
+                    break;
+                }
+            }
+        } else {
+            this->expectWord("delete");
+            this->expectWord("from");
+            this->target(change);
+            this->alias(change);
+        }
+        if (this->takeWord("where")) {
+            change->where = this->expression();
+        }
+        this->end();
+        return change;
+    }
+
+    // The file to change.
+    private function target(Change change): void {
+        Token token = this->peek();
+        if (!in_array([TokenKind::Path, TokenKind::Text, TokenKind::Name], token->kind)) {
+            this->fail("a file");
+        }
+        this->at++;
+        change->target->path = token->text;
+        change->target->quoted = true;
+    }
+
+    private function alias(Change change): void {
+        if (this->takeWord("as") || this->isName()) {
+            change->target->alias = this->name("an alias");
+        }
+    }
+
+    // A column to set.
+    private function settable(): string[] {
+        if (this->isName() && this->primary() instanceof Expr::Name(parts)) {
+            return parts;
+        }
+        this->fail("a column's name");
+        return [];
     }
 
     private function query(): Select {
         Select select = new Select();
         if (this->takeWord("with")) {
             select->with = this->common();
+        }
+        if (this->at == 0 && (this->peek()->isWord("insert") || this->peek()->isWord("update")
+            || this->peek()->isWord("delete"))) {
+            throw new QueryException(strtoupper(this->peek()->text) + " has no rows to give: run it with execute()");
         }
         this->expectWord("select");
         select->distinct = this->takeWord("distinct");

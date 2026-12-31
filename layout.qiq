@@ -1,0 +1,487 @@
+// How a column is laid out in a Parquet file: as plain values, or for JSON,
+// as structs and lists. Takes JSON apart to be stored that way.
+import Column, Type from "./column";
+import text_of, int_of, double_of from "./reader";
+import value_end, string_end, skip_space, has_escape, json_type, read_string, compact from "./json";
+
+// How values are stored. Text that's all dates or times is stored as that,
+// which reads back as the same text.
+enum Stored {
+    // Only nulls so far: it can be stored as anything.
+    case Nothing;
+    case Bool;
+    case Int;
+    case Double;
+    case Text;
+    case Date;
+    case Timestamp;
+    // JSON as text, for values that have nothing in common.
+    case Json;
+    case Struct;
+    case List;
+}
+
+// A column, or something in one.
+final class Layout {
+    // An object with more keys than this is probably a map from something,
+    // and would make a file with far too many columns.
+    const int KEYS = 200;
+    const int DEPTH = 32;
+
+    public Stored kind = Stored::Nothing;
+    // What's in a struct. A list has one thing in it, its element.
+    public string[] names = [];
+    public Layout[] inside = [];
+    // The first of the leaves in this, and how many there are. Leaves are
+    // what values are stored for, each like a column of its own.
+    public int first = 0;
+    public int leaves = 1;
+    // Which object a key was last found in, to notice when it's there twice.
+    private int objects = 0;
+    private int[] seen = [];
+    // Where the next key is likely to be.
+    private int next = 0;
+
+    // A struct that never has any keys can't be stored as one.
+    function isLeaf(): bool {
+        return this->kind != Stored::List && (this->kind != Stored::Struct || len(this->names) == 0);
+    }
+
+    // How a leaf's values are stored.
+    function stored(): Stored {
+        return this->kind == Stored::Struct ? Stored::Json : this->kind;
+    }
+
+    // Makes this fit values of another kind too.
+    function meet(Stored other): void {
+        if (other == Stored::Nothing || other == this->kind || this->kind == Stored::Json) {
+            return;
+        }
+        if (this->kind == Stored::Nothing) {
+            this->kind = other;
+            if (other == Stored::List) {
+                this->inside = [new Layout()];
+            }
+            return;
+        }
+        if (is_text(this->kind) && is_text(other)) {
+            this->kind = Stored::Text;
+        } else if ((this->kind == Stored::Int && other == Stored::Double)
+            || (this->kind == Stored::Double && other == Stored::Int)) {
+            this->kind = Stored::Double;
+        } else {
+            this->becomeJson();
+        }
+    }
+
+    function becomeJson(): void {
+        this->kind = Stored::Json;
+        this->names = [];
+        this->inside = [];
+        this->seen = [];
+    }
+
+    // Makes this fit everything that another layout does.
+    function merge(Layout other): void {
+        this->meet(other->kind);
+        if (this->kind == Stored::List && other->kind == Stored::List) {
+            this->inside[0]->merge(other->inside[0]);
+        } else if (this->kind == Stored::Struct && other->kind == Stored::Struct) {
+            foreach (other->names as index => name) {
+                int at = this->add(name);
+                if (at < 0) {
+                    return;
+                }
+                this->inside[at]->merge(other->inside[index]);
+            }
+        }
+    }
+
+    // Whether what's stored in this way can be read as if it were in the
+    // other, which is this merged with others.
+    function fits(Layout other): bool {
+        if (this->isLeaf() || other->isLeaf()) {
+            return this->isLeaf() && other->isLeaf()
+                && (this->kind == Stored::Nothing || this->stored() == other->stored());
+        }
+        if (this->kind != other->kind || this->names != other->names) {
+            return false;
+        }
+        foreach (this->inside as index => layout) {
+            if (!layout->fits(other->inside[index])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether values that another layout was learned from can be stored in
+    // this one. Whether text is all dates is still to be seen.
+    function takes(Layout other): bool {
+        if (other->kind == Stored::Nothing || (this->isLeaf() && this->stored() == Stored::Json)) {
+            return true;
+        }
+        if (is_text(this->kind)) {
+            return is_text(other->kind);
+        }
+        if (this->kind != other->kind) {
+            return this->kind == Stored::Double && other->kind == Stored::Int;
+        }
+        if (this->kind == Stored::List) {
+            return this->inside[0]->takes(other->inside[0]);
+        }
+        foreach (other->names as index => name) {
+            int place = array_search(this->names, name);
+            if (place < 0 || !this->inside[place]->takes(other->inside[index])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function copy(): Layout {
+        Layout copy = new Layout();
+        copy->merge(this);
+        return copy;
+    }
+
+    // The number of a key's place, which is made if there's none. Returns -1
+    // if there are too many, and this is JSON from now on.
+    private function add(string name): int {
+        foreach (this->names as index => known) {
+            if (known == name) {
+                return index;
+            }
+        }
+        if (len(this->names) >= Layout::KEYS) {
+            this->becomeJson();
+            return -1;
+        }
+        this->names[] = name;
+        this->inside[] = new Layout();
+        this->seen[] = 0;
+        return len(this->names) - 1;
+    }
+
+    // An object starts.
+    function enter(): void {
+        this->objects++;
+        this->next = 0;
+    }
+
+    // The number of a key's place, or -1 if it can't have one: there are too
+    // many, or this object has had it already.
+    function place(string name, bool mayAdd): int {
+        int index = this->next;
+        if (index >= len(this->names) || this->names[index] != name) {
+            index = -1;
+            foreach (this->names as at => known) {
+                if (known == name) {
+                    index = at;
+                    break;
+                }
+            }
+            if (index < 0) {
+                index = mayAdd ? this->add(name) : -1;
+            }
+        }
+        if (index < 0 || this->seen[index] == this->objects) {
+            return -1;
+        }
+        this->seen[index] = this->objects;
+        this->next = index + 1;
+        return index;
+    }
+
+    function had(int index): bool {
+        return this->seen[index] == this->objects;
+    }
+
+    // Numbers the leaves, and returns them. A value that's there has the
+    // definition level `level` + 1, and is inside `lists` lists.
+    function number(Leaf[] all, int level, int lists): void {
+        this->first = len(all);
+        if (this->isLeaf()) {
+            all[] = new Leaf(this, level + 1, lists);
+        } else if (this->kind == Stored::List) {
+            this->inside[0]->number(all, level + 2, lists + 1);
+        } else {
+            foreach (this->inside as layout) {
+                layout->number(all, level + 1, lists);
+            }
+        }
+        this->leaves = len(all) - this->first;
+        if (this->kind == Stored::Struct && len(this->seen) == 0) {
+            this->seen = new int[len(this->names)];
+        }
+    }
+}
+
+private function is_text(Stored kind): bool {
+    return kind == Stored::Text || kind == Stored::Date || kind == Stored::Timestamp;
+}
+
+// The values of one leaf. The levels say, for each value and for each that's
+// missing, how much of what it's in is there (`defined`), and which list it
+// goes on with (`repeated`), 0 being a new row.
+final class Leaf {
+    public int[] defined = [];
+    public int[] repeated = [];
+    // Only the values that are there.
+    public Column values;
+
+    function __construct(public Layout layout, public int level, public int lists) {
+        Type type = Type::Text;
+        switch (layout->stored()) {
+            case Stored::Bool:
+                type = Type::Bool;
+            case Stored::Int:
+                type = Type::Int;
+            case Stored::Double:
+                type = Type::Double;
+            default:
+        }
+        this->values = new Column(type);
+    }
+}
+
+private class BadJsonException extends RuntimeException {}
+
+// Goes through JSON values.
+final class Shredder {
+    private byte[] data = [];
+    private int at = 0;
+    private Leaf[] leaves = [];
+
+    // Makes a layout fit all of a column's values. False if some of them
+    // aren't valid JSON.
+    function learn(Column column, Layout layout): bool {
+        try {
+            foreach (column->texts as row => text) {
+                if (!column->isNull(row)) {
+                    this->start(text);
+                    this->learnValue(layout, 0);
+                    this->end();
+                }
+            }
+            return true;
+        } catch (BadJsonException e) {
+            // Whoever wrote it may know what it means.
+            layout->becomeJson();
+        } catch (JsonException e) {
+            layout->becomeJson();
+        }
+        return false;
+    }
+
+    // Takes a column's values apart. The layout has to fit them.
+    function shred(Column column, Layout layout): Leaf[] {
+        this->leaves = [];
+        layout->number(this->leaves, 0, 0);
+        foreach (column->texts as row => text) {
+            if (column->isNull(row)) {
+                this->missing(layout, 0, 0);
+            } else {
+                this->start(text);
+                this->value(layout, 0, 0, 0);
+            }
+        }
+        return this->leaves;
+    }
+
+    private function start(string text): void {
+        this->data = string_to_bytes(text);
+        // So that a number is seen to end.
+        this->data[] = 10;
+        this->at = skip_space(this->data, 0);
+    }
+
+    private function end(): void {
+        if (skip_space(this->data, this->at) != len(this->data)) {
+            throw new BadJsonException();
+        }
+    }
+
+    // Moves past spaces, and returns what's next.
+    private function peek(): byte {
+        this->at = skip_space(this->data, this->at);
+        if (this->at >= len(this->data)) {
+            throw new BadJsonException();
+        }
+        return this->data[this->at];
+    }
+
+    // The key that's next. Moves to its value.
+    private function key(): string {
+        if (this->peek() != 34) {
+            throw new BadJsonException();
+        }
+        string name = this->string();
+        if (this->peek() != 58) {
+            throw new BadJsonException();
+        }
+        this->at++;
+        this->peek();
+        return name;
+    }
+
+    private function string(): string {
+        int from = this->at;
+        int close = string_end(this->data, from);
+        if (close < 0) {
+            throw new BadJsonException();
+        }
+        this->at = close + 1;
+        return has_escape(this->data, from, close) ? read_string(text_of(this->data, from, close + 1))
+            : text_of(this->data, from + 1, close);
+    }
+
+    // Moves past what's between two things in an object or array, or past
+    // its end. Returns whether there's another.
+    private function another(byte close): bool {
+        byte next = this->peek();
+        this->at++;
+        if (next != 44 && next != close) {
+            throw new BadJsonException();
+        }
+        return next == 44;
+    }
+
+    // Moves into an object or array. Returns whether there's anything in it.
+    private function enter(byte close): bool {
+        this->at++;
+        if (this->peek() == close) {
+            this->at++;
+            return false;
+        }
+        return true;
+    }
+
+    private function valueEnd(): int {
+        int end = value_end(this->data, this->at);
+        if (end <= this->at) {
+            throw new BadJsonException();
+        }
+        return end;
+    }
+
+    private function learnValue(Layout layout, int depth): void {
+        int from = this->at;
+        byte first = this->data[from];
+        if (first == 123 || first == 91) {
+            layout->meet(depth >= Layout::DEPTH ? Stored::Json : first == 123 ? Stored::Struct : Stored::List);
+        } else {
+            int end = this->valueEnd();
+            Type type = json_type(this->data, from, end);
+            if (type == Type::Text) {
+                if (first != 34) {
+                    throw new BadJsonException();
+                }
+                if (has_escape(this->data, from, end)) {
+                    // Throws if it can't be read.
+                    this->string();
+                }
+            }
+            layout->meet(type == Type::Null ? Stored::Nothing : type == Type::Text ? Stored::Text
+                : type == Type::Bool ? Stored::Bool : type == Type::Int ? Stored::Int : Stored::Double);
+            this->at = end;
+            return;
+        }
+        if (layout->kind == Stored::Json) {
+            this->at = this->valueEnd();
+            return;
+        }
+        if (first == 91) {
+            bool more = this->enter(93);
+            while (more) {
+                this->peek();
+                this->learnValue(layout->inside[0], depth + 1);
+                more = this->another(93);
+            }
+            return;
+        }
+        layout->enter();
+        bool more = this->enter(125);
+        while (more) {
+            int place = layout->place(this->key(), true);
+            if (place < 0) {
+                layout->becomeJson();
+                this->at = from;
+                this->at = this->valueEnd();
+                return;
+            }
+            this->learnValue(layout->inside[place], depth + 1);
+            more = this->another(125);
+        }
+    }
+
+    // There's nothing for any of the leaves in this.
+    private function missing(Layout layout, int level, int repeated): void {
+        for (int index = layout->first; index < layout->first + layout->leaves; index++) {
+            Leaf leaf = this->leaves[index];
+            leaf->defined[] = level;
+            leaf->repeated[] = repeated;
+        }
+    }
+
+    // `level` is the definition level if the value is missing, and `lists`
+    // is how many lists it's in.
+    private function value(Layout layout, int level, int repeated, int lists): void {
+        byte[] data = this->data;
+        int from = this->at;
+        byte first = data[from];
+        if (first == 110) {
+            this->at += 4;
+            this->missing(layout, level, repeated);
+            return;
+        }
+        if (layout->isLeaf()) {
+            Leaf leaf = this->leaves[layout->first];
+            Column values = leaf->values;
+            leaf->defined[] = level + 1;
+            leaf->repeated[] = repeated;
+            values->size++;
+            switch (layout->stored()) {
+                case Stored::Bool:
+                    this->at = this->valueEnd();
+                    values->ints[] = first == 116 ? 1 : 0;
+                case Stored::Int:
+                    this->at = this->valueEnd();
+                    values->ints[] = int_of(data, from, this->at);
+                case Stored::Double:
+                    this->at = this->valueEnd();
+                    values->doubles[] = double_of(data, from, this->at);
+                case Stored::Json:
+                    this->at = this->valueEnd();
+                    values->texts[] = compact(data, from, this->at);
+                default:
+                    values->texts[] = this->string();
+            }
+            return;
+        }
+        if (layout->kind == Stored::List) {
+            bool more = this->enter(93);
+            if (!more) {
+                this->missing(layout, level + 1, repeated);
+            }
+            while (more) {
+                this->peek();
+                this->value(layout->inside[0], level + 2, repeated, lists + 1);
+                repeated = lists + 1;
+                more = this->another(93);
+            }
+            return;
+        }
+        layout->enter();
+        bool more = this->enter(125);
+        while (more) {
+            this->value(layout->inside[layout->place(this->key(), false)], level + 1, repeated, lists);
+            more = this->another(125);
+        }
+        foreach (layout->inside as index => inside) {
+            if (!layout->had(index)) {
+                this->missing(inside, level + 1, repeated);
+            }
+        }
+    }
+}

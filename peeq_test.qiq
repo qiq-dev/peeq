@@ -1,5 +1,5 @@
 import Test from "std/testing";
-import query, export, describe, Query, Rows, ColumnInfo from "./peeq";
+import query, execute, export, describe, Query, Rows, ColumnInfo from "./peeq";
 import QueryException from "./errors";
 import run from "./cli";
 import ParquetFile, Chunk, Kind from "./schema";
@@ -683,6 +683,136 @@ private function ten_to(int power): double {
 
 private function array_repeat_text(string text, int count): string {
     return implode(array_repeat(text, count), "");
+}
+
+function test_nested_parquet(Test t): void {
+    string text = `{"u":{"n":"Zoë","l":["x",null],"d":"2026-12-31"},"m":[[1],[],null],"o":[{"a":1,"b":null},null],"x":{"k":1},"e":{}}
+`
+        + `{"u":null,"m":[],"o":null,"x":[1,"a"],"e":{}}
+`
+        + `{"u":{"n":null,"l":[],"d":null},"m":null,"o":[],"x":"s","e":null}
+`;
+    // Text and JSON in one column make it text, so that x isn't nested.
+    foreach (["select u, m, o, e from @", "select u, m, o, e from @ order by 1 = 1"] as sql) {
+        t->equal(through_parquet(text, sql)->toJson(), on(text, "select u, m, o, e from @"));
+    }
+    // A key that's missing in some rows is null there.
+    t->equal(through_parquet(`{"u":{"a":1}}
+{"u":{"b":[2.5]}}
+{"u":{}}
+`, "select * from @")->toJson(), `[{"u":{"a":1,"b":null}},{"u":{"a":null,"b":[2.5]}},{"u":{"a":null,"b":null}}]`);
+    // What has nothing in common is kept as JSON.
+    foreach ([`{"u":{"a":1}}
+{"u":[1]}
+`, `{"u":{"a":1}}
+{"u":{"a":"x"}}
+`, `{"u":{"a":1,"a":2}}
+`, `{"u":[1,"x",{}]}
+`] as mixed) {
+        t->equal(through_parquet(mixed, "select * from @")->toJson(), on(mixed, "select * from @"));
+    }
+
+    // Groups of rows that turn out to have different keys.
+    string[] lines = array_repeat(`{"u":{"a":1}}`, 125000);
+    lines[] = `{"u":{"a":0.5,"late":["x"]}}`;
+    t->equal(through_parquet(implode(lines, "\n") + "\n", "select * from @")->row(125000)->getString("u"),
+        `{"a":0.5,"late":["x"]}`);
+}
+
+// Runs changes on a file with `text`, whose name @ stands for, and returns
+// what's then in it.
+private function changed(string text, string extension, string[] changes, string inside = ""): string {
+    string path = temp_file("peeq-test-");
+    string file = path + extension;
+    file_put_contents(file, text);
+    try {
+        foreach (changes as sql) {
+            execute(str_replace(sql, "@", "'" + file + inside + "'"));
+        }
+        return file_get_contents(file);
+    } finally {
+        unlink(path);
+        unlink(file);
+    }
+}
+
+function test_changing_csv(Test t): void {
+    string text = "id;name;price\r\n1;\"Ada\";1.50\r\n2;Bo;007\r\n3;\"a;\"\"b\";3";
+    t->equal(changed(text, ".csv", ["update @ set name = 'x;y' where id = 2"]),
+        str_replace(text, "Bo", "\"x;y\""));
+    t->equal(changed(text, ".csv", ["update @ u set price = null, id = u.id + 1 where id = (select max(id) from @)"]),
+        str_replace(text, "3;\"a;\"\"b\";3", "4;\"a;\"\"b\";"));
+    t->equal(changed(text, ".csv", ["delete from @ where id <> 3"]), "id;name;price\r\n3;\"a;\"\"b\";3");
+    t->equal(changed(text, ".csv", ["insert into @ (name, id) values ('x', 4), ('q\"', 2 + 3)"]),
+        text + "\r\n4;x;\r\n5;\"q\"\"\";\r\n");
+    t->equal(changed("a\n1\n2\n", ".csv", ["insert into @ select a + 2 from @", "update @ set a = null where a = 1"]),
+        "a\n\"\"\n2\n3\n4\n");
+    t->equal(changed(text, ".csv", ["delete from @", "delete from @"]), "id;name;price\r\n");
+    foreach (["update @ set nope = 1", "update @ set id = 1, ID = 2", "insert into @ values (1)",
+        "insert into @ (id) values (name)", "delete from @ where nope", "select * from @", "delete @"] as sql) {
+        t->equal(str_starts_with(error_of(fn() => changed(text, ".csv", [sql])), "no error"), false);
+    }
+    contains(t, error_of(fn() => query("delete from a.csv")->toJson()), "run it with execute()");
+}
+
+function test_changing_json(Test t): void {
+    string text = "[\n  {\"id\": 1, \"x\": 1.50},\n  {\"id\": 2, \"u\": {\"n\": \"é\"}},\n  {\"id\": 3}\n]\n";
+    t->equal(changed(text, ".json", ["update @ set u.n = 'q', id = 5 where id = 2"]),
+        str_replace(str_replace(text, "é", "q"), "\"id\": 2", "\"id\": 5"));
+    t->equal(changed(text, ".json", ["update @ set u.n = true where id = 3"]),
+        str_replace(text, "\"id\": 3", "\"id\": 3,\"u\":{\"n\":true}"));
+    t->equal(changed(text, ".json", ["delete from @ where id > 1"]), "[\n  {\"id\": 1, \"x\": 1.50}\n]\n");
+    t->equal(changed(text, ".json", ["delete from @ where id < 3"]), "[\n  {\"id\": 3}\n]\n");
+    t->equal(changed(text, ".json", ["insert into @ (u.n, id) values (null, 4)"]),
+        str_replace(text, "3}", "3},\n  {\"u\":{\"n\":null},\"id\":4}"));
+    t->equal(changed(text, ".json", ["delete from @", "insert into @ (a) values (1), (2)"]),
+        "[\n{\"a\":1},\n{\"a\":2}\n]\n");
+    string inside = `{"m": 1.0, "rows": [{"id":1},{"id":2}], "o": {"a": 1}}`;
+    t->equal(changed(inside, ".json", ["delete from @ where id = 1", "insert into @ values (7)"], ":rows"),
+        `{"m": 1.0, "rows": [{"id":2},{"id":7}], "o": {"a": 1}}`);
+    t->equal(changed(inside, ".json", ["update @ set a = 'x'"], ":o"), str_replace(inside, "\"a\": 1", "\"a\": \"x\""));
+    contains(t, error_of(fn() => changed(inside, ".json", ["delete from @"], ":o")), "is an object, not an array");
+    contains(t, error_of(fn() => changed(inside, ".json", ["insert into @ (m) values (1)"])), "is one object");
+    t->equal(changed("{\"id\":1}\n{\"id\":2}\n{\"id\":3}", ".jsonl",
+        ["delete from @ where id <> 2", "insert into @ values (4)"]),
+        "{\"id\":2}\n{\"id\":4}\n");
+}
+
+function test_changing_parquet(Test t): void {
+    string path = temp_file("peeq-test-");
+    string file = path + ".parquet";
+    file_put_contents(path, `{"id":1,"day":"2026-12-31","t":"a","u":{"a":1,"l":["x"]}}
+{"id":2,"day":null,"t":"b","u":null}
+{"id":3,"day":"2025-01-01","t":"c","u":{"a":null,"l":[]}}
+`);
+    try {
+        export(f"select * from '{path}'", file);
+        Kind[] kinds = array_map(new ParquetFile("", file)->leaves, fn(node) => node->kind);
+        t->equal(execute(f"update '{file}' set id = id * 10, t = '2026-01-01', day = null where id > 1"), 2);
+        t->equal(execute(f"delete from '{file}' where id = 20"), 1);
+        t->equal(execute(f"insert into '{file}' (id, u) values (4, null), (5, '{{\"l\":[\"y\"]}}')"), 2);
+        t->equal(execute(f"delete from '{file}' where id = 99"), 0);
+        t->equal(query(f"select * from '{file}'")->toJson(),
+            `[{"id":1,"day":"2026-12-31","t":"a","u":{"a":1,"l":["x"]}},`
+            + `{"id":30,"day":null,"t":"2026-01-01","u":{"a":null,"l":[]}},{"id":4,"day":null,"t":null,"u":null},`
+            + `{"id":5,"day":null,"t":null,"u":{"a":null,"l":["y"]}}]`);
+        byte[] before = file_get_bytes(file);
+        foreach (["update @ set id = 1.5", "update @ set day = 'soon'", "insert into @ (id) values ('x')",
+            "insert into @ (u) values ('{\"no\":1}')", "insert into @ (u) values ('{')",
+            "update @ set u.a = 1"] as sql) {
+            t->equal(str_starts_with(error_of(fn() => to_string(execute(str_replace(sql, "@", "'" + file + "'")))),
+                "no error"), false);
+        }
+        t->equal(file_get_bytes(file) == before, true);
+        // The columns are still the same.
+        execute(f"delete from '{file}'");
+        foreach (new ParquetFile("", file)->leaves as index => leaf) {
+            t->equal(leaf->kind, kinds[index]);
+        }
+    } finally {
+        unlink(path);
+        unlink(file);
+    }
 }
 
 function test_dates_in_parquet(Test t): void {

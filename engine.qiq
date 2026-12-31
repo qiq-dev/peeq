@@ -12,7 +12,8 @@ import WindowStage from "./over";
 import Joined from "./join";
 import spread, keep from "./filter";
 import Writer, Format from "./output";
-import ParquetWriter, StoredGroup, Stored, stored_kinds, parquet_footer from "./store";
+import ParquetWriter, MisplacedException, StoredGroup, common_layouts, parquet_footer from "./store";
+import Layout from "./layout";
 import File, unlink, temp_file, file_get_contents from "std/file";
 import parallel, Task, WorkerException from "std/async";
 import min from "std/math";
@@ -60,12 +61,13 @@ function answer(Select select, Source[] sources, int jobs): Answer {
 
 // Runs a query and writes its rows to a file.
 function write_answer(Select select, Source[] sources, int jobs, Format format, File output): int {
-    // The Parquet columns that turned out to have dates and other text.
-    map[string, bool] mixed = {};
+    // How to lay out a Parquet file, once it's known what all the processes
+    // found.
+    Layout[] given = [];
     while (true) {
         Plan plan = plan_for(select, sources);
         Writer writer = new Writer(format, plan->names);
-        writer->asText = array_map(plan->names, fn(string name) => map_key_exists(mixed, name));
+        writer->layouts = given;
         if (plan->windows != null || plan->grouped || len(plan->orders) > 0 || plan->limit >= 0 || plan->offset > 0) {
             ?(Part[]) parts = read_parts(plan, sources, jobs, null);
             if (parts == null) {
@@ -74,7 +76,7 @@ function write_answer(Select select, Source[] sources, int jobs, Format format, 
             Batch rows = finish(plan, parts);
             close_sources(sources);
             if (format == Format::Parquet) {
-                return store_rows(plan, rows, writer, output);
+                return store_rows(plan, rows, output);
             }
             output->write(writer->start());
             for (int from = 0; from < rows->size; from += Reader::ROWS) {
@@ -91,19 +93,14 @@ function write_answer(Select select, Source[] sources, int jobs, Format format, 
         if (parts == null) {
             continue;
         }
-        Stored[] kinds = [];
+        Layout[] layouts = [];
         if (format == Format::Parquet) {
-            bool[] asText = writer->asText[:];
-            kinds = stored_kinds(all_stored(parts), stored_types(plan), asText);
-            if (asText != writer->asText) {
+            ?(Layout[]) common = common_layouts(all_stored(parts), stored_types(plan), given);
+            if (common == null) {
                 remove_files(parts);
-                foreach (asText as index => isMixed) {
-                    if (isMixed) {
-                        mixed[plan->names[index]] = true;
-                    }
-                }
                 continue;
             }
+            layouts = common;
         }
         // An open file can still be read once it's deleted. Doing that now
         // leaves nothing behind if writing the output ends the program, as
@@ -119,7 +116,7 @@ function write_answer(Select select, Source[] sources, int jobs, Format format, 
         close_sources(sources);
         try {
             if (format == Format::Parquet) {
-                return join_parquet(plan, parts, files, kinds, output);
+                return join_parquet(plan, parts, files, layouts, output);
             }
             output->write(writer->start());
             int written = 0;
@@ -169,7 +166,7 @@ private function all_stored(Part[] parts): StoredGroup[] {
 }
 
 // Writes a Parquet file with the rows that the parts' files have.
-private function join_parquet(Plan plan, Part[] parts, File[] files, Stored[] kinds, File output): int {
+private function join_parquet(Plan plan, Part[] parts, File[] files, Layout[] layouts, File output): int {
     output->write("PAR1");
     int at = 4;
     int rows = 0;
@@ -181,35 +178,93 @@ private function join_parquet(Plan plan, Part[] parts, File[] files, Stored[] ki
         }
         at += copy_rest(files[index], output);
     }
-    output->writeBytes(parquet_footer(plan->names, kinds, all_stored(parts), starts));
+    output->writeBytes(parquet_footer(plan->names, layouts, all_stored(parts), starts));
     return rows;
 }
 
+// Writes a Parquet file again: the rows that a query finds in it, and some
+// more. The columns stay what they are.
+function rewrite_parquet(Select select, Source[] sources, int jobs, Batch more, Layout[] layouts, File output): void {
+    Part added = new Part([]);
+    added->path = temp_file("peeq-");
+    File file = File::open(added->path, "w");
+    ?(Part[]) parts = null;
+    File[] files = [];
+    try {
+        Type[] types = array_map(more->columns, fn(Column column) => column->type);
+        ParquetWriter parquet = new ParquetWriter(file, types, layouts);
+        parquet->strict = true;
+        Plan plan = plan_for(select, sources);
+        guard(added, function(): void {
+            for (int from = 0; from < more->size; from += ParquetWriter::ROWS) {
+                parquet->add(slice(more, from, min(more->size, from + ParquetWriter::ROWS)));
+            }
+            parquet->flush();
+        });
+        file->close();
+        added->stored = parquet->groups;
+        if (added->failure != "") {
+            settle(plan, sources, sources[0], added);
+        }
+        Writer writer = new Writer(Format::Parquet, plan->names);
+        writer->layouts = layouts;
+        writer->strict = true;
+        Part[] all = [];
+        while (true) {
+            parts = read_parts(plan, sources, jobs, writer);
+            if (parts != null) {
+                all = parts[:];
+                break;
+            }
+            plan = plan_for(select, sources);
+        }
+        all[] = added;
+        foreach (all_stored(all) as group) {
+            foreach (group->layouts as index => layout) {
+                Layout both = layouts[index]->copy();
+                both->merge(layout);
+                if (!both->fits(layouts[index])) {
+                    throw new QueryException("the column '" + plan->names[index] + "' can't hold a value it's given");
+                }
+            }
+        }
+        foreach (all as part) {
+            files[] = File::open(part->path);
+        }
+        join_parquet(plan, all, files, layouts, output);
+    } finally {
+        file->close();
+        foreach (files as one) {
+            one->close();
+        }
+        remove_files(parts ?? []);
+        remove_files([added]);
+    }
+}
+
 // Writes a Parquet file with rows that are in memory.
-private function store_rows(Plan plan, Batch rows, Writer writer, File output): int {
+private function store_rows(Plan plan, Batch rows, File output): int {
     Type[] types = stored_types(plan);
-    bool[] asText = writer->asText[:];
+    Layout[] given = [];
     while (true) {
         Part part = new Part([]);
         part->path = temp_file("peeq-");
         File file = File::open(part->path, "w");
         try {
-            ParquetWriter parquet = new ParquetWriter(file, types, asText);
+            ParquetWriter parquet = new ParquetWriter(file, types, given);
             for (int from = 0; from < rows->size; from += ParquetWriter::ROWS) {
                 parquet->add(slice(rows, from, min(rows->size, from + ParquetWriter::ROWS)));
             }
             parquet->flush();
             file->close();
             part->stored = parquet->groups;
-            bool[] mixed = asText[:];
-            Stored[] kinds = stored_kinds(part->stored, types, mixed);
-            if (mixed != asText) {
-                asText = mixed;
+            ?(Layout[]) layouts = common_layouts(part->stored, types, given);
+            if (layouts == null) {
                 continue;
             }
             File written = File::open(part->path);
             try {
-                return join_parquet(plan, [part], [written], kinds, output);
+                return join_parquet(plan, [part], [written], layouts, output);
             } finally {
                 written->close();
             }
@@ -270,6 +325,8 @@ private function settle(Plan plan, Source[] sources, Source source, Part part): 
             plan->owners[part->field]->widen(plan->fields[part->field], part->type);
         case "key":
             look_further(sources);
+        case "misplaced":
+            throw new QueryException("the column '" + plan->names[part->field] + "' can't hold a value it's given");
         default:
             throw new QueryException(part->message);
     }
@@ -292,6 +349,9 @@ private function guard(Part part, function(): void read): void {
     } catch (QueryException e) {
         part->failure = "query";
         part->message = e->getMessage();
+    } catch (MisplacedException e) {
+        part->failure = "misplaced";
+        part->field = e->column;
     } catch (IOException e) {
         part->failure = "query";
         part->message = e->getMessage();
@@ -454,7 +514,9 @@ private final class Pipeline {
         }
         part->groups = plan->grouped ? plan->groups() : null;
         if (writer != null && file != null && writer->format == Format::Parquet) {
-            this->parquet = new ParquetWriter(file, stored_types(plan), writer->asText);
+            ParquetWriter parquet = new ParquetWriter(file, stored_types(plan), writer->layouts);
+            parquet->strict = writer->strict;
+            this->parquet = parquet;
         }
     }
 

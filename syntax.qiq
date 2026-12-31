@@ -57,6 +57,29 @@ enum Expr {
     }
 }
 
+enum ChangeKind {
+    case Insert;
+    case Update;
+    case Delete;
+}
+
+// An INSERT, UPDATE, or DELETE.
+class Change {
+    public From target;
+    // What's set, as names are written: ["user", "name"] for user.name.
+    public string[][] columns = [];
+    // For UPDATE, what each is set to.
+    public Expr[] values = [];
+    // For INSERT, the rows of VALUES, or else a query.
+    public Expr[][] rows = [];
+    public ?Select select = null;
+    public ?Expr where = null;
+
+    function __construct(public ChangeKind kind) {
+        this->target = new From();
+    }
+}
+
 // One of the things to select. `name` is its heading: the alias, or else
 // the expression as it was written.
 class Item {

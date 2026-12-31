@@ -3,23 +3,10 @@
 import Column, Type, Batch from "./column";
 import ThriftWriter from "./thrift";
 import Snappy from "./snappy";
+import Layout, Leaf, Shredder, Stored from "./layout";
 import days_of, micros_of from "./dates";
 import File from "std/file";
 import min from "std/math";
-
-// How a column is stored. Text that's all dates or times is stored as that,
-// which reads back as the same text.
-enum Stored {
-    case Bool;
-    case Int;
-    case Double;
-    case Text;
-    case Json;
-    case Date;
-    case Timestamp;
-    // Only nulls so far: it can be stored as anything.
-    case Nothing;
-}
 
 // One column of a group, once it's written.
 class StoredChunk {
@@ -29,6 +16,8 @@ class StoredChunk {
     public int start = 0;
     public int dictionary = 0;
     public int size = 0;
+    // How many values it has, with the ones that are missing.
+    public int values = 0;
     // Its size before compression.
     public int raw = 0;
     public bool compressed = false;
@@ -40,9 +29,18 @@ class StoredChunk {
 }
 
 class StoredGroup {
+    // One for each leaf of the columns' layouts.
     public StoredChunk[] chunks = [];
+    public Layout[] layouts = [];
 
     function __construct(public int rows) {}
+}
+
+// Thrown when a value can't be stored in the column it's for.
+private class MisplacedException extends RuntimeException {
+    function __construct(public int column) {
+        parent::__construct("a value doesn't fit its column");
+    }
 }
 
 final class ParquetWriter {
@@ -52,15 +50,19 @@ final class ParquetWriter {
     const int TEXT = 67108864;
 
     public StoredGroup[] groups = [];
+    // Whether the layouts that are given are what the file must have.
+    public bool strict = false;
     private Batch rows;
     private int text = 0;
     private int at = 0;
     private Snappy snappy;
+    private Shredder shredder;
     private Doubles doubles;
 
-    // `asText` are the columns whose dates have to stay text, as others in
-    // them aren't dates.
-    function __construct(private File file, private Type[] types, private bool[] asText) {
+    // `given` is how to lay out the columns, or empty if that's to be found
+    // out from each group's values.
+    function __construct(private File file, private Type[] types, private Layout[] given) {
+        this->shredder = new Shredder();
         this->rows = Batch::empty(types);
         this->snappy = new Snappy();
         this->doubles = new Doubles();
@@ -90,14 +92,44 @@ final class ParquetWriter {
         }
         StoredGroup group = new StoredGroup(this->rows->size);
         foreach (this->rows->columns as index => column) {
-            group->chunks[] = this->chunk(column, this->asText[index]);
+            if (this->strict && column->type == Type::Json) {
+                Layout found = new Layout();
+                if (!this->shredder->learn(column, found) || !this->given[index]->takes(found)) {
+                    throw new MisplacedException(index);
+                }
+            }
+            Layout layout = len(this->given) > 0 ? this->given[index]->copy() : new Layout();
+            group->layouts[] = layout;
+            if (column->type != Type::Json) {
+                StoredChunk chunk = this->chunk(column, layout->kind == Stored::Text, null);
+                group->layouts[index] = new Layout();
+                group->layouts[index]->kind = chunk->kind;
+                group->chunks[] = chunk;
+                continue;
+            }
+            if (len(this->given) == 0) {
+                this->shredder->learn(column, layout);
+            }
+            foreach (this->shredder->shred(column, layout) as leaf) {
+                StoredChunk chunk = this->chunk(leaf->values, leaf->layout->kind == Stored::Text
+                    && len(this->given) > 0, leaf);
+                if (leaf->layout->stored() == Stored::Json) {
+                    chunk->bounded = false;
+                } else {
+                    leaf->layout->kind = chunk->kind;
+                }
+                group->chunks[] = chunk;
+            }
         }
         this->groups[] = group;
         this->rows = Batch::empty(this->types);
         this->text = 0;
     }
 
-    private function chunk(Column column, bool asText): StoredChunk {
+    // With `leaf`, the column has only the values that are there, and the
+    // leaf says where they go. With `asText`, dates have to stay text, as
+    // others in the column aren't dates.
+    private function chunk(Column column, bool asText, ?Leaf leaf): StoredChunk {
         StoredChunk chunk = new StoredChunk();
         chunk->start = this->at;
         int count = column->size;
@@ -105,6 +137,7 @@ final class ParquetWriter {
         foreach (nulls as isNull) {
             chunk->nulls += isNull ? 1 : 0;
         }
+        chunk->values = leaf == null ? count : len(leaf->defined);
         // What's stored: text, or else whole numbers, which for doubles are
         // their bits.
         string[] texts = [];
@@ -117,7 +150,7 @@ final class ParquetWriter {
                 case Type::Text:
                     chunk->kind = Stored::Text;
                     texts = column->texts;
-                    if (!asText) {
+                    if (!asText && leaf?->layout->stored() != Stored::Json) {
                         (Stored kind, int[] moments) = moments_of(column);
                         if (kind != Stored::Text) {
                             chunk->kind = kind;
@@ -126,9 +159,6 @@ final class ParquetWriter {
                             width = kind == Stored::Date ? 4 : 8;
                         }
                     }
-                case Type::Json:
-                    chunk->kind = Stored::Json;
-                    texts = column->texts;
                 case Type::Double:
                     chunk->kind = Stored::Double;
                     numbers = this->doubles->bits(column);
@@ -160,27 +190,41 @@ final class ParquetWriter {
         while (1 << bits < chunk->dictionary) {
             bits++;
         }
-        for (int from = 0; from < count; from += ParquetWriter::PAGE) {
-            int to = min(count, from + ParquetWriter::PAGE);
+        int[] sizes = hasDictionary ? [chunk->dictionary] : [];
+        int from = 0;
+        int nextValue = 0;
+        while (from < chunk->values) {
+            int to = min(chunk->values, from + ParquetWriter::PAGE);
             int[] rows = [];
-            for (int row = from; row < to; row++) {
-                if (len(nulls) == 0 || !nulls[row]) {
-                    rows[] = row;
+            byte[] page = [];
+            if (leaf != null) {
+                // A row's values are all on one page.
+                while (to < chunk->values && leaf->repeated[to] > 0) {
+                    to++;
                 }
-            }
-            // First which rows are null, after how many bytes that takes.
-            byte[] levels = [];
-            if (len(rows) == to - from) {
-                pack_run(levels, 1, to - from, 1);
+                if (leaf->lists > 0) {
+                    pack_levels(page, leaf->repeated[from:to], leaf->lists);
+                }
+                int[] defined = leaf->defined[from:to];
+                pack_levels(page, defined, leaf->level);
+                foreach (defined as level) {
+                    if (level == leaf->level) {
+                        rows[] = nextValue;
+                        nextValue++;
+                    }
+                }
             } else {
                 int[] there = new int[to - from];
-                foreach (rows as row) {
-                    there[row - from] = 1;
+                for (int row = from; row < to; row++) {
+                    if (len(nulls) == 0 || !nulls[row]) {
+                        rows[] = row;
+                        there[row - from] = 1;
+                    }
                 }
-                pack(levels, there, 1);
+                pack_levels(page, there, 1);
             }
-            byte[] page = little_bytes(len(levels), 4);
-            append_bytes(page, levels);
+            sizes[] = to - from;
+            from = to;
             if (hasDictionary) {
                 page[] = to_byte(bits);
                 pack(page, array_map(rows, fn(int row) => indexes[row]), bits);
@@ -205,9 +249,7 @@ final class ParquetWriter {
         foreach (pages as index => page) {
             byte[] body = chunk->compressed ? packed[index] : page;
             bool isDictionary = hasDictionary && index == 0;
-            int first = (hasDictionary ? index - 1 : index) * ParquetWriter::PAGE;
-            byte[] header = page_header(len(page), len(body), isDictionary,
-                isDictionary ? chunk->dictionary : min(count - first, ParquetWriter::PAGE), hasDictionary);
+            byte[] header = page_header(len(page), len(body), isDictionary, sizes[index], hasDictionary);
             this->file->writeBytes(header);
             this->file->writeBytes(body);
             chunk->raw += len(header) + len(page);
@@ -217,12 +259,15 @@ final class ParquetWriter {
             }
         }
         this->at += chunk->size;
+        if (leaf != null) {
+            chunk->nulls = chunk->values - count;
+        }
         return chunk;
     }
 
     // Finds the lowest and highest value.
     private function bound(StoredChunk chunk, Column column, string[] texts, int[] numbers, int width): void {
-        if (chunk->kind == Stored::Nothing || chunk->kind == Stored::Json) {
+        if (chunk->kind == Stored::Nothing) {
             return;
         }
         bool[] nulls = column->nulls;
@@ -423,6 +468,18 @@ private function pack(byte[] out, int[] values, int bits): void {
     pack_bits(out, values, from, count, bits);
 }
 
+// The levels of a page, after how many bytes they take.
+private function pack_levels(byte[] page, int[] levels, int most): void {
+    int bits = 1;
+    while (most >> bits > 0) {
+        bits++;
+    }
+    byte[] packed = [];
+    pack(packed, levels, bits);
+    append_bytes(page, little_bytes(len(packed), 4));
+    append_bytes(page, packed);
+}
+
 private function pack_varint(byte[] out, int value): void {
     while (value > 127) {
         out[] = to_byte((value & 127) | 128);
@@ -535,58 +592,55 @@ private final class Doubles {
     }
 }
 
-// What each column is stored as, going by all the groups. Puts true in
-// `asText` for one that's only dates in some of them: they have to be written
-// again.
-function stored_kinds(StoredGroup[] groups, Type[] types, bool[] asText): Stored[] {
-    Stored[] kinds = [];
-    foreach (types as index => type) {
-        Stored kind = Stored::Nothing;
-        foreach (groups as group) {
-            Stored other = group->chunks[index]->kind;
-            if (kind == Stored::Nothing) {
-                kind = other;
-            } else if (other != Stored::Nothing && other != kind) {
-                asText[index] = true;
-            }
+// How each column is laid out, going by all the groups, or null if some of
+// them have to be written again: puts how in `given`.
+function common_layouts(StoredGroup[] groups, Type[] types, Layout[] given): ?(Layout[]) {
+    Layout[] all = array_map(types, fn(Type type) => new Layout());
+    foreach (groups as group) {
+        foreach (group->layouts as index => layout) {
+            all[index]->merge(layout);
         }
-        if (kind == Stored::Nothing) {
-            switch (type) {
-                case Type::Bool:
-                    kind = Stored::Bool;
-                case Type::Double:
-                    kind = Stored::Double;
-                case Type::Text, Type::Null:
-                    kind = Stored::Text;
-                case Type::Json:
-                    kind = Stored::Json;
-                default:
-                    kind = Stored::Int;
-            }
-        }
-        kinds[] = kind;
     }
-    return kinds;
+    foreach (groups as group) {
+        foreach (group->layouts as index => layout) {
+            if (!layout->fits(all[index])) {
+                array_splice(given, 0, len(given), all);
+                return null;
+            }
+        }
+    }
+    foreach (types as index => type) {
+        if (all[index]->kind == Stored::Nothing) {
+            all[index]->kind = type == Type::Bool ? Stored::Bool : type == Type::Double ? Stored::Double
+                : type == Type::Json ? Stored::Json : type == Type::Int ? Stored::Int : Stored::Text;
+        }
+    }
+    return all;
 }
 
 // What goes after the groups. `starts` says where each group's process's
 // file is in the whole one.
-function parquet_footer(string[] names, Stored[] kinds, StoredGroup[] groups, int[] starts): byte[] {
+function parquet_footer(string[] names, Layout[] layouts, StoredGroup[] groups, int[] starts): byte[] {
     ThriftWriter meta = new ThriftWriter();
     int total = 0;
     foreach (groups as group) {
         total += group->rows;
     }
+    // Where each leaf is: the names of all that it's in.
+    string[][] paths = [];
+    Layout[] leaves = [];
+    int elements = 1;
+    foreach (names as index => name) {
+        elements += find_leaves(layouts[index], [name], paths, leaves);
+    }
     meta->int32(1, 1);
-    meta->list(2, len(names) + 1, 12);
+    meta->list(2, elements, 12);
     meta->elementStruct();
     meta->bytes(4, string_to_bytes("schema"));
     meta->int32(5, len(names));
     meta->end();
     foreach (names as index => name) {
-        meta->elementStruct();
-        schema_element(meta, name, kinds[index]);
-        meta->end();
+        schema_elements(meta, name, layouts[index]);
     }
     meta->int64(3, total);
     meta->list(4, len(groups), 12);
@@ -601,7 +655,7 @@ function parquet_footer(string[] names, Stored[] kinds, StoredGroup[] groups, in
             meta->elementStruct();
             meta->int64(2, 0);
             meta->begin(3);
-            chunk_details(meta, names[index], kinds[index], chunk, group->rows, starts[number] + chunk->start);
+            chunk_details(meta, paths[index], leaves[index]->stored(), chunk, starts[number] + chunk->start);
             meta->end();
             meta->end();
         }
@@ -613,8 +667,8 @@ function parquet_footer(string[] names, Stored[] kinds, StoredGroup[] groups, in
     }
     meta->bytes(6, string_to_bytes("peeq"));
     // The statistics are in each type's usual order.
-    meta->list(7, len(names), 12);
-    foreach (names as name) {
+    meta->list(7, len(leaves), 12);
+    foreach (leaves as leaf) {
         meta->elementStruct();
         meta->begin(1);
         meta->end();
@@ -637,11 +691,65 @@ private function storage_of(Stored kind): int {
             return 1;
         case Stored::Double:
             return 5;
-        case Stored::Text, Stored::Json, Stored::Nothing:
+        case Stored::Text, Stored::Nothing, Stored::Json:
             return 6;
         default:
             return 2;
     }
+}
+
+// Finds a column's leaves, and returns how many elements the schema has for
+// it.
+private function find_leaves(Layout layout, string[] path, string[][] paths, Layout[] leaves): int {
+    if (layout->isLeaf()) {
+        paths[] = path;
+        leaves[] = layout;
+        return 1;
+    }
+    if (layout->kind == Stored::List) {
+        string[] next = path[:];
+        array_push(next, "list", "element");
+        return 2 + find_leaves(layout->inside[0], next, paths, leaves);
+    }
+    int count = 1;
+    foreach (layout->inside as index => inside) {
+        string[] next = path[:];
+        next[] = layout->names[index];
+        count += find_leaves(inside, next, paths, leaves);
+    }
+    return count;
+}
+
+private function schema_elements(ThriftWriter meta, string name, Layout layout): void {
+    meta->elementStruct();
+    if (layout->isLeaf()) {
+        schema_element(meta, name, layout->stored());
+        meta->end();
+        return;
+    }
+    meta->int32(3, 1);
+    meta->bytes(4, string_to_bytes(name));
+    meta->int32(5, len(layout->inside));
+    if (layout->kind == Stored::Struct) {
+        meta->end();
+        foreach (layout->inside as index => inside) {
+            schema_elements(meta, layout->names[index], inside);
+        }
+        return;
+    }
+    // A list has a group that repeats, with the element in it.
+    meta->int32(6, 3);
+    meta->begin(10);
+    meta->begin(3);
+    meta->end();
+    meta->end();
+    meta->end();
+    meta->elementStruct();
+    meta->int32(3, 2);
+    meta->bytes(4, string_to_bytes("list"));
+    meta->int32(5, 1);
+    meta->end();
+    schema_elements(meta, "element", layout->inside[0]);
 }
 
 private function schema_element(ThriftWriter meta, string name, Stored kind): void {
@@ -651,7 +759,7 @@ private function schema_element(ThriftWriter meta, string name, Stored kind): vo
     meta->bytes(4, string_to_bytes(name));
     // What the values mean: in the older way, and then the newer one.
     switch (kind) {
-        case Stored::Text:
+        case Stored::Text, Stored::Nothing:
             meta->int32(6, 0);
             meta->begin(10);
             meta->begin(1);
@@ -684,18 +792,19 @@ private function schema_element(ThriftWriter meta, string name, Stored kind): vo
     }
 }
 
-private function chunk_details(ThriftWriter meta, string name, Stored kind, StoredChunk chunk, int rows,
-    int start): void {
+private function chunk_details(ThriftWriter meta, string[] path, Stored kind, StoredChunk chunk, int start): void {
     meta->int32(1, storage_of(kind));
     int[] encodings = chunk->dictionary > 0 ? [0, 3, 8] : [0, 3];
     meta->list(2, len(encodings), 5);
     foreach (encodings as encoding) {
         meta->elementNumber(encoding);
     }
-    meta->list(3, 1, 8);
-    meta->element(string_to_bytes(name));
+    meta->list(3, len(path), 8);
+    foreach (path as name) {
+        meta->element(string_to_bytes(name));
+    }
     meta->int32(4, chunk->compressed ? 1 : 0);
-    meta->int64(5, rows);
+    meta->int64(5, chunk->values);
     meta->int64(6, chunk->raw);
     meta->int64(7, chunk->size);
     meta->int64(9, start + chunk->dictionary);

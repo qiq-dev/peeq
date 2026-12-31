@@ -58,7 +58,13 @@ final class Lexer {
             this->skipSpace();
             int start = this->at;
             if (len(tokens) > 0 && this->expectsFile(tokens[len(tokens) - 1])) {
-                tokens[] = this->path(start);
+                tokens[] = this->path(start, false);
+                continue;
+            }
+            bool isInto = len(tokens) == 2 && tokens[0]->isWord("insert") && tokens[1]->isWord("into");
+            if ((isInto || (len(tokens) == 1 && tokens[0]->isWord("update")))
+                && !in_array(["", "'", "\"", "`"], this->peek())) {
+                tokens[] = this->path(start, isInto);
                 continue;
             }
             Token token = this->next(start);
@@ -117,10 +123,14 @@ final class Lexer {
         }
     }
 
-    private function path(int start): Token {
+    // With `beforeList`, a bracket starts the list of columns.
+    private function path(int start, bool beforeList): Token {
         int open = 0;
         while (this->peek() != "" && !ctype_space(this->peek()) && this->peek() != ";" && this->peek() != ",") {
             if (this->peek() == "(") {
+                if (beforeList) {
+                    break;
+                }
                 open++;
             } else if (this->peek() == ")") {
                 if (open == 0 && len(this->outside) > 0) {
