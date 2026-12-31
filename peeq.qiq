@@ -1,4 +1,4 @@
-// Runs SQL on CSV and JSON files.
+// Runs SQL on CSV, JSON, and Parquet files.
 //
 //   import query from "github.com/qiq-dev/peeq";
 //
@@ -100,8 +100,8 @@ final class Query {
         return this;
     }
 
-    // Reads the files as "csv", "tsv", "json", or "jsonl", whatever their
-    // names and contents suggest.
+    // Reads the files as "csv", "tsv", "json", "jsonl", or "parquet",
+    // whatever their names and contents suggest.
     function format(string format): Query {
         this->options->format = format;
         return this;

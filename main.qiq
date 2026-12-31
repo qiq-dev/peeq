@@ -1,4 +1,4 @@
-// peeq: SQL for CSV and JSON files.
+// peeq: SQL for CSV, JSON, and Parquet files.
 import run from "./cli";
 import argv, exit from "std/os";
 

@@ -2,7 +2,11 @@ import Test from "std/testing";
 import query, export, describe, Query, Rows, ColumnInfo from "./peeq";
 import QueryException from "./errors";
 import run from "./cli";
-import temp_file, file_put_contents, file_put_bytes, file_get_contents, unlink from "std/file";
+import ParquetFile from "./schema";
+import ParquetReader from "./parquet";
+import Field from "./reader";
+import Batch, Type from "./column";
+import temp_file, file_put_contents, file_put_bytes, file_get_contents, file_get_bytes, unlink from "std/file";
 import gzencode from "std/compress";
 
 function users(): string {
@@ -366,6 +370,97 @@ function test_tables(Test t): void {
     string path = temp_file("peeq-test-");
     file_put_contents(path, "n,t\n5,a\n10,\"b\nc\"\n");
     t->equal(query("select * from '" + path + "'")->toTable(), " n  t\n──  ───\n 5  a\n10  b↵c\n");
+    unlink(path);
+}
+
+function test_parquet_types(Test t): void {
+    t->equal(query("select id, small, big, x, half, ok from testdata/types.parquet")->toJson(),
+        `[{"id":1,"small":-1,"big":1,"x":0.1,"half":0.5,"ok":true},`
+        + `{"id":2,"small":null,"big":1.8446744073709552e+19,"x":null,"half":1.25,"ok":null},`
+        + `{"id":3,"small":127,"big":null,"x":-2.5e+300,"half":null,"ok":false}]`);
+    t->equal(query("select name, day, at, price, raw from testdata/types.parquet")->toJson(),
+        `[{"name":"Zoë","day":"2026-12-31","at":"2026-12-31 10:00:00.5","price":12.34,"raw":"00ff"},`
+        + `{"name":null,"day":"1969-02-28","at":null,"price":-0.05,"raw":"text"},`
+        + `{"name":"a\nb","day":null,"at":"1969-12-31 23:59:59","price":null,"raw":null}]`);
+}
+
+function test_parquet_nesting(Test t): void {
+    string file = "testdata/nested.parquet";
+    t->equal(query("select chapters, author, sales from " + file)->toJson(),
+        `[{"chapters":[{"title":"a","pages":[1,2]},{"title":"b","pages":[]}],"author":{"name":"Ada","born":1815},`
+        + `"sales":{"uk":5,"us":null}},{"chapters":[],"author":{"name":null,"born":null},"sales":{}},`
+        + `{"chapters":null,"author":null,"sales":null}]`);
+    t->equal(query("select author.name, author.born + 1 as next from " + file + " where author.born > 0")->toJson(),
+        `[{"author.name":"Ada","next":1816}]`);
+    t->equal(query(f"select b.title, c.title as chapter, p from {file} b, unnest(b.chapters) c, unnest(c.pages) p"
+        + " order by p")->toJson(), `[{"title":"One","chapter":"a","p":1},{"title":"One","chapter":"a","p":2}]`);
+    contains(t, error_of(fn() => query("select * from " + file + ":chapters")->toJson()), "use UNNEST");
+}
+
+function test_parquet_encodings(Test t): void {
+    foreach (["plain", "delta", "split", "dictionary"] as name) {
+        string file = "testdata/" + name + ".parquet";
+        t->equal(query("select count(*) as rows, count(s) as s, sum(n) as n, sum(d) as d, max(s) as top from "
+            + file)->toJson(),
+            `[{"rows":5000,"s":4500,"n":-2500,"d":3124375,"top":"item 999"}]`);
+        t->equal(query("select n, s, d, k from " + file + " where d = 1000.25")->toJson(),
+            `[{"n":-493,"s":"item 1333","d":1000.25,"k":"blue"}]`);
+    }
+}
+
+function test_parquet_in_parts(Test t): void {
+    // However the rows are shared out, each is read once.
+    ParquetFile file = new ParquetFile("test", "testdata/delta.parquet");
+    Field[] fields = [new Field("n", ["n"], 0, Type::Int), new Field("k", ["k"], 0, Type::Text)];
+    foreach ([[0, 5000], [0, 1, 1999, 2000, 2001, 5000], [0, 777, 3333, 4999, 5000]] as cuts) {
+        int rows = 0;
+        int right = 0;
+        for (int part = 1; part < len(cuts); part++) {
+            ParquetReader reader = new ParquetReader(file, fields, cuts[part - 1], cuts[part]);
+            while (true) {
+                ?Batch batch = reader->next();
+                if (batch == null) {
+                    break;
+                }
+                for (int row = 0; row < batch->size; row++) {
+                    right += batch->columns[0]->ints[row] == rows * 7 % 1000 - 500
+                        && batch->columns[1]->texts[row] == ["red", "green", "blue"][rows % 3] ? 1 : 0;
+                    rows++;
+                }
+            }
+        }
+        t->equal([rows, right], [5000, 5000]);
+    }
+}
+
+function test_damaged_parquet(Test t): void {
+    byte[] whole = file_get_bytes("testdata/dictionary.parquet");
+    string path = temp_file("peeq-test-");
+    byte[] shorter = whole[:900];
+    array_splice(shorter, 900, 0, whole[1000:]);
+    foreach ([whole[:len(whole) - 1], whole[:6], shorter] as data) {
+        file_put_bytes(path, data);
+        contains(t, error_of(fn() => query("select * from '" + path + "'")->toJson()), path + ": ");
+    }
+    // Every byte in turn: some changes do no harm, but none may crash it.
+    byte[] small = file_get_bytes("testdata/nested.parquet");
+    for (int at = 4; at < len(small); at += 7) {
+        byte[] data = small[:];
+        data[at] = to_byte(to_int(data[at]) ^ 85);
+        file_put_bytes(path, data);
+        error_of(fn() => query("select * from '" + path + "'")->toJson());
+    }
+    file_put_contents(path, "a,b\n1,2\n");
+    contains(t, error_of(fn() => new Query("select * from '" + path + "'")->format("parquet")->run()->toJson()),
+        "isn't a Parquet file");
+    unlink(path);
+    contains(t, error_of(fn() => to_string(export("select 1", "out.parquet"))), "can't write Parquet");
+}
+
+function test_zero_bytes(Test t): void {
+    string path = temp_file("peeq-test-");
+    file_put_bytes(path, [97, 10, 120, 0, 121, 10]);
+    t->equal(query("select a from '" + path + "'")->toJson(), "[{\"a\":\"x\u{fffd}y\"}]");
     unlink(path);
 }
 

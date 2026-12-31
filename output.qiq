@@ -22,6 +22,8 @@ enum Format: string {
                 return Format::Json;
             case ".jsonl", ".ndjson":
                 return Format::JsonLines;
+            case ".parquet":
+                throw new QueryException("can't write Parquet files yet: use .csv, .tsv, .json, or .jsonl");
             default:
                 throw new QueryException("can't tell what format to write " + path
                     + " in: name it .csv, .tsv, .json, or .jsonl, or say which format to use");

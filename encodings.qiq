@@ -1,0 +1,277 @@
+// The ways that Parquet packs numbers and strings.
+import QueryException from "./errors";
+import min from "std/math";
+
+function little_endian(byte[] data, int at, int bytes): int {
+    int value = 0;
+    for (int index = 0; index < bytes; index++) {
+        value |= to_int(data[at + index]) << (8 * index);
+    }
+    return value;
+}
+
+// Where some strings are in some bytes.
+final class Spans {
+    public int[] from;
+    public int[] to;
+
+    function __construct(public byte[] data, int count) {
+        this->from = new int[count];
+        this->to = new int[count];
+    }
+
+    // Values that all have the same length.
+    static function fixed(byte[] data, int at, int length, int count): Spans {
+        if (length < 0 || count * length > len(data) - at) {
+            throw new QueryException("a page is cut short");
+        }
+        Spans spans = new Spans(data, count);
+        for (int index = 0; index < count; index++) {
+            spans->from[index] = at + index * length;
+            spans->to[index] = at + (index + 1) * length;
+        }
+        return spans;
+    }
+
+    // Values that each follow their length.
+    static function plain(byte[] data, int at, int count): Spans {
+        Spans spans = new Spans(data, count);
+        for (int index = 0; index < count; index++) {
+            int length = to_int(data[at]) | (to_int(data[at + 1]) << 8) | (to_int(data[at
+                + 2]) << 16) | (to_int(data[at + 3]) << 24);
+            at += 4;
+            spans->from[index] = at;
+            at += length;
+            spans->to[index] = at;
+        }
+        if (at > len(data)) {
+            throw new QueryException("a page is cut short");
+        }
+        return spans;
+    }
+
+    // DELTA_LENGTH_BYTE_ARRAY: all the lengths, and then all the bytes.
+    static function lengths(byte[] data, int at, int count): Spans {
+        Deltas lengths = new Deltas(data, at, count);
+        Spans spans = new Spans(data, count);
+        int from = lengths->end;
+        for (int index = 0; index < count; index++) {
+            int length = lengths->values[index];
+            if (length < 0 || length > len(data) - from) {
+                throw new QueryException("a page is cut short");
+            }
+            spans->from[index] = from;
+            from += length;
+            spans->to[index] = from;
+        }
+        return spans;
+    }
+
+    // DELTA_BYTE_ARRAY: each value is the start of the one before, and then
+    // some more.
+    static function prefixes(byte[] data, int at, int count): Spans {
+        Deltas shared = new Deltas(data, at, count);
+        Spans rest = Spans::lengths(data, shared->end, count);
+        int total = 0;
+        int before = 0;
+        for (int index = 0; index < count; index++) {
+            if (shared->values[index] < 0 || shared->values[index] > before) {
+                throw new QueryException("a page is damaged");
+            }
+            before = shared->values[index] + rest->to[index] - rest->from[index];
+            total += before;
+        }
+        Spans spans = new Spans(new byte[total], count);
+        byte[] out = spans->data;
+        int written = 0;
+        int last = 0;
+        for (int index = 0; index < count; index++) {
+            int from = written;
+            for (int offset = 0; offset < shared->values[index]; offset++) {
+                out[written] = out[last + offset];
+                written++;
+            }
+            for (int offset = rest->from[index]; offset < rest->to[index]; offset++) {
+                out[written] = data[offset];
+                written++;
+            }
+            spans->from[index] = from;
+            spans->to[index] = written;
+            last = from;
+        }
+        return spans;
+    }
+}
+
+// The `count` numbers of `width` bits from data[at] on, lowest bits first.
+// Bits after the end of the data are 0, as some writers leave them out.
+function unpack(byte[] data, int at, int width, int[] to, int start, int count): void {
+    if (width == 0) {
+        for (int index = 0; index < count; index++) {
+            to[start + index] = 0;
+        }
+        return;
+    }
+    if (width > 56) {
+        // More than fit in `held` along with what's left of a byte.
+        for (int index = 0; index < count; index++) {
+            int bit = index * width;
+            int first = at + (bit >> 3);
+            int shift = bit & 7;
+            int value = (little_endian(data, first, min(8, len(data) - first)) >> shift) & ((1 << (64 - shift)) - 1);
+            if (shift == 0) {
+                value = little_endian(data, first, min(8, len(data) - first));
+            } else if (shift + width > 64) {
+                value |= to_int(data[first + 8]) << (64 - shift);
+            }
+            to[start + index] = width == 64 ? value : value & ((1 << width) - 1);
+        }
+        return;
+    }
+    int mask = (1 << width) - 1;
+    int held = 0;
+    int bits = 0;
+    int end = len(data);
+    for (int index = 0; index < count; index++) {
+        while (bits < width) {
+            if (at < end) {
+                held |= to_int(data[at]) << bits;
+            }
+            at++;
+            bits += 8;
+        }
+        to[start + index] = held & mask;
+        held = held >> width;
+        bits -= width;
+    }
+}
+
+// The RLE and bit-packing hybrid: `count` numbers of `width` bits.
+function hybrid(byte[] data, int at, int end, int width, int count): int[] {
+    if (width > 32) {
+        throw new QueryException("a page is damaged");
+    }
+    int[] values = new int[count];
+    int done = 0;
+    while (done < count) {
+        if (at >= end) {
+            throw new QueryException("a page is cut short");
+        }
+        (int header, int next) = varint(data, at);
+        at = next;
+        if ((header & 1) == 1) {
+            int groups = header >> 1;
+            int wanted = min(count - done, groups * 8);
+            if (groups <= 0 || at + (wanted * width) / 8 > end) {
+                throw new QueryException("a page is cut short");
+            }
+            unpack(data, at, width, values, done, wanted);
+            at += groups * width;
+            done += wanted;
+            continue;
+        }
+        int length = min(count - done, header >> 1);
+        int bytes = (width + 7) / 8;
+        int value = little_endian(data, at, bytes);
+        at += bytes;
+        if (length <= 0) {
+            throw new QueryException("a page is damaged");
+        }
+        if (value != 0) {
+            for (int index = done; index < done + length; index++) {
+                values[index] = value;
+            }
+        }
+        done += length;
+    }
+    return values;
+}
+
+// Whether the hybrid data is one run of `value` that's `count` long, as it
+// is for the levels of a column without nulls.
+function is_run(byte[] data, int at, int value, int count): bool {
+    (int header, int next) = varint(data, at);
+    return (header & 1) == 0 && header >> 1 >= count && to_int(data[next]) == value;
+}
+
+private function varint(byte[] data, int at): (int, int) {
+    int value = 0;
+    for (int shift = 0; shift < 70; shift += 7) {
+        int b = to_int(data[at]);
+        at++;
+        value |= (b & 127) << shift;
+        if (b < 128) {
+            return (value, at);
+        }
+    }
+    throw new QueryException("a page is damaged");
+}
+
+// DELTA_BINARY_PACKED: `count` numbers, each as how much more it is than
+// the one before.
+final class Deltas {
+    public int[] values;
+    // Where they end in the data.
+    public int end = 0;
+
+    function __construct(byte[] data, int at, int count) {
+        this->values = new int[count];
+        (int block, int second) = varint(data, at);
+        (int miniblocks, int third) = varint(data, second);
+        (int total, int fourth) = varint(data, third);
+        (int first, int next) = varint(data, fourth);
+        at = next;
+        if (total < count || miniblocks <= 0 || block <= 0 || block % miniblocks != 0 || block / miniblocks % 8 != 0
+            || block > 1048576) {
+            throw new QueryException("a page is damaged");
+        }
+        int each = block / miniblocks;
+        int[] values = this->values;
+        int last = unzigzag(first);
+        if (count > 0) {
+            values[0] = last;
+        }
+        int done = 1;
+        int[] deltas = new int[each];
+        while (done < count) {
+            (int smallest, int widths) = varint(data, at);
+            int least = unzigzag(smallest);
+            at = widths + miniblocks;
+            for (int mini = 0; mini < miniblocks && done < count; mini++) {
+                int width = to_int(data[widths + mini]);
+                if (width > 64 || at + each * width / 8 > len(data)) {
+                    throw new QueryException("a page is cut short");
+                }
+                unpack(data, at, width, deltas, 0, each);
+                at += each * width / 8;
+                int wanted = min(each, count - done);
+                for (int index = 0; index < wanted; index++) {
+                    last += least + deltas[index];
+                    values[done + index] = last;
+                }
+                done += wanted;
+            }
+        }
+        this->end = at;
+    }
+}
+
+private function unzigzag(int value): int {
+    return ((value >> 1) & 9223372036854775807) ^ -(value & 1);
+}
+
+// BYTE_STREAM_SPLIT puts the first bytes of all the values first, then all
+// the second ones, and so on. This puts each value's together again.
+function unsplit(byte[] data, int at, int length, int count): byte[] {
+    if (length <= 0 || count * length > len(data) - at) {
+        throw new QueryException("a page is cut short");
+    }
+    byte[] whole = new byte[count * length];
+    for (int part = 0; part < length; part++) {
+        int from = at + part * count;
+        for (int index = 0; index < count; index++) {
+            whole[index * length + part] = data[from + index];
+        }
+    }
+    return whole;
+}

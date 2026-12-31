@@ -3,8 +3,10 @@
 import QueryException, RecordException from "./errors";
 import Column, Type, common_type from "./column";
 import Window from "./window";
-import Reader, Field from "./reader";
+import Reader, BatchReader, Field from "./reader";
 import CsvReader, CsvLayout, csv_layout, guess_delimiter from "./csv";
+import ParquetFile from "./schema";
+import ParquetReader from "./parquet";
 import JsonReader, JsonFinder, Shape, json_shape, skip_to_object from "./json";
 import File, file_exists, is_dir, is_file, filesize, path_extension, temp_file, unlink from "std/file";
 import GzipReader from "std/compress";
@@ -12,7 +14,7 @@ import min from "std/math";
 
 // How to read a file, where its name and contents don't say.
 class ReadOptions {
-    // "csv", "tsv", "json", or "jsonl".
+    // "csv", "tsv", "json", "jsonl", or "parquet".
     public ?string format = null;
     // What's between a CSV file's fields.
     public ?string delimiter = null;
@@ -47,12 +49,14 @@ final class Source {
 
     public bool json = false;
     private bool gzip = false;
+    private ?ParquetFile parquet = null;
     private byte delimiter = 44;
     private int size = 0;
     public int start = 0;
-    // The columns of a CSV file.
+    // The columns of a CSV file. Others have a shape.
     private Field[] csvFields = [];
     private Shape shape;
+    private bool shaped = false;
     // Whether all of the file has been looked at for its columns.
     private bool whole = false;
     // Whether records tend to start on a new line, so that a reader can
@@ -113,18 +117,37 @@ final class Source {
 
     private function inspect(ReadOptions options): void {
         File file = File::open(this->path);
-        byte[] magic = file->read(2);
+        byte[] magic = file->read(4);
         file->close();
-        this->gzip = len(magic) == 2 && magic[0] == 31 && magic[1] == 139;
+        this->gzip = len(magic) >= 2 && magic[0] == 31 && magic[1] == 139;
         this->size = this->gzip ? Reader::END : filesize(this->path);
+
+        if (magic == [80, 65, 82, 69]) {
+            throw new QueryException(this->name + ": the Parquet file is encrypted");
+        }
+        if (magic == [80, 65, 82, 49] || options->format == "parquet") {
+            if (magic != [80, 65, 82, 49]) {
+                throw new QueryException(this->name + ": it isn't a Parquet file");
+            }
+            if (this->inside != "") {
+                throw new QueryException(this->name
+                    + ": only JSON has something inside it to name after a :. In a Parquet file, use UNNEST for a list");
+            }
+            ParquetFile parquet = new ParquetFile(this->name, this->path);
+            parquet->root->describe(this->shape);
+            this->parquet = parquet;
+            this->shaped = true;
+            return;
+        }
 
         Window window = this->window(0);
         window->more(0);
         string format = options->format ?? (this->inside == "" ? this->guessFormat(window->data) : "json");
         if (!in_array(["csv", "tsv", "json", "jsonl"], format)) {
-            throw new QueryException("can't read the format '" + format + "': it's csv, tsv, json, or jsonl");
+            throw new QueryException("can't read the format '" + format + "': it's csv, tsv, json, jsonl, or parquet");
         }
         this->json = format == "json" || format == "jsonl";
+        this->shaped = this->json;
         if (this->inside != "") {
             this->narrow();
             window = this->window(this->start);
@@ -232,14 +255,18 @@ final class Source {
 
     // Roughly how much there is to read.
     function weight(): int {
+        if (this->parquet != null) {
+            // It's compressed too, but quicker to read.
+            return this->size * 4;
+        }
         // A gzipped file holds several times its size.
         return this->gzip ? filesize(this->path) * 8 : this->size - this->start;
     }
 
     // What the values are like where some keys lead, or null if there's
-    // nothing there or it isn't JSON.
+    // nothing there or it's a CSV file.
     function shapeOf(string[] path): ?Shape {
-        ?Shape shape = this->json ? this->shape : null;
+        ?Shape shape = this->shaped ? this->shape : null;
         foreach (path as part) {
             shape = shape?->find(part);
         }
@@ -248,7 +275,7 @@ final class Source {
 
     // The columns SELECT * selects.
     function columns(): Field[] {
-        if (!this->json) {
+        if (!this->shaped) {
             return this->csvFields;
         }
         Field[] fields = [];
@@ -261,7 +288,7 @@ final class Source {
     // The column a name means, or null if there's none: one with the same
     // name, or else one that differs only in case.
     function find(string[] parts): ?Field {
-        if (this->json) {
+        if (this->shaped) {
             ?Shape shape = this->shape;
             foreach (parts as part) {
                 shape = shape?->find(part);
@@ -288,7 +315,7 @@ final class Source {
 
     // Notes that a column has values of a wider type.
     function widen(Field field, Type type): void {
-        if (!this->json) {
+        if (!this->shaped) {
             this->csvFields[field->position]->type = common_type(this->csvFields[field->position]->type, type);
             return;
         }
@@ -314,6 +341,10 @@ final class Source {
 
     // The file in up to `count` pieces.
     function pieces(int count): Piece[] {
+        ?ParquetFile parquet = this->parquet;
+        if (parquet != null) {
+            return this->size < 1048576 ? [new Piece(0, parquet->rows, false)] : split_rows(parquet, count);
+        }
         int length = this->size - this->start;
         int parts = this->gzip || !this->splits || length < Source::SMALL ? 1 : min(count, length / 1048576);
         Piece[] pieces = [];
@@ -326,7 +357,11 @@ final class Source {
 
     // Reads a piece's records. With `every`, a JSON key that isn't one of
     // the fields throws NewKeyException.
-    function reader(Piece piece, Field[] fields, bool every): Reader {
+    function reader(Piece piece, Field[] fields, bool every): BatchReader {
+        ?ParquetFile parquet = this->parquet;
+        if (parquet != null) {
+            return new ParquetReader(parquet, fields, piece->start, min(piece->end, parquet->rows));
+        }
         Window window = piece->search ? this->findStart(piece->start) : this->window(piece->start);
         if (this->json) {
             return new JsonReader(window, fields, piece->end, every ? [] : null);
@@ -373,6 +408,33 @@ final class Source {
         }
         return f"{this->name}, line {line}: {message}";
     }
+}
+
+// A Parquet file's rows in up to `count` pieces. They meet between groups of
+// rows where that keeps them about even, as part of a group takes longer to
+// find than all of one.
+private function split_rows(ParquetFile file, int count): Piece[] {
+    Piece[] pieces = [];
+    int each = file->rows / count;
+    int start = 0;
+    for (int part = 1; part <= count; part++) {
+        int end = part == count ? file->rows : each * part;
+        int near = each / 4 + 1;
+        if (part < count) {
+            foreach (file->groups as group) {
+                int apart = group->start < each * part ? each * part - group->start : group->start - each * part;
+                if (apart < near) {
+                    near = apart;
+                    end = group->start;
+                }
+            }
+        }
+        if (end > start || (part == count && len(pieces) == 0)) {
+            pieces[] = new Piece(start, end, false);
+            start = end;
+        }
+    }
+    return pieces;
 }
 
 // Opens a query's files.

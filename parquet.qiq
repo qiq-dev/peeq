@@ -1,0 +1,589 @@
+// Reads the rows of Parquet files.
+import QueryException from "./errors";
+import Column, Type, Batch, common_type from "./column";
+import BatchReader, Reader, Field, MisfitException from "./reader";
+import ParquetFile, Node, Chunk, RowGroup, Kind, read_all from "./schema";
+import Thrift from "./thrift";
+import Values from "./values";
+import hybrid, is_run, little_endian from "./encodings";
+import decompress from "./compression";
+import File from "std/file";
+import min, max from "std/math";
+
+// Reads the rows from number `start` up to `end`. A position is the number
+// of a row.
+final class ParquetReader extends BatchReader {
+    private File input;
+    private Source[] sources = [];
+    private int at;
+    private int group = -1;
+
+    function __construct(private ParquetFile file, private Field[] fields, private int start, private int end) {
+        this->input = File::open(file->path);
+        this->at = start;
+        Values values = new Values();
+        foreach (fields as field) {
+            Node node = file->root;
+            bool alone = true;
+            foreach (field->path as part) {
+                ?Node inside = node->find(part);
+                if (inside == null) {
+                    throw new QueryException("there's no column " + field->name);
+                }
+                node = inside;
+                alone = alone && !node->repeated;
+            }
+            LeafReader[] leaves = [];
+            for (int leaf = node->leaf; leaf < node->leaf + node->leaves; leaf++) {
+                leaves[] = new LeafReader(this->input, file->leaves[leaf], values);
+            }
+            this->sources[] = new Source(node, leaves, alone && node->isLeaf());
+        }
+    }
+
+    function next(): ?Batch {
+        this->firstPosition = this->start;
+        this->position = this->end;
+        if (this->at >= this->end) {
+            return null;
+        }
+        try {
+            return this->batch();
+        } catch (QueryException e) {
+            throw new QueryException(this->file->name + ": " + e->getMessage());
+        } catch (LogicException e) {
+            throw new QueryException(this->file->name + ": the Parquet file is damaged");
+        }
+    }
+
+    private function batch(): Batch {
+        RowGroup[] groups = this->file->groups;
+        while (this->group < 0 || this->at >= groups[this->group]->start + groups[this->group]->rows) {
+            this->group++;
+            RowGroup group = groups[this->group];
+            if (this->at < group->start + group->rows) {
+                foreach (this->sources as source) {
+                    source->open(group, this->at - group->start);
+                }
+            }
+        }
+        RowGroup group = groups[this->group];
+        int size = min(Reader::ROWS, min(this->end, group->start + group->rows) - this->at);
+        foreach (this->sources as source) {
+            size = min(size, source->available());
+        }
+        Column[] columns = [];
+        foreach (this->sources as index => source) {
+            columns[] = fit(source->read(size), this->fields[index]);
+        }
+        this->at += size;
+        return new Batch(columns, size);
+    }
+}
+
+// Makes a column have the type that the query was planned with.
+private function fit(Column column, Field field): Column {
+    if (column->type == field->type) {
+        return column;
+    }
+    if (common_type(field->type, column->type) != field->type) {
+        throw new MisfitException(field->slot, common_type(field->type, column->type));
+    }
+    Column fitted = Column::sized(field->type, column->size);
+    fitted->nulls = column->nulls;
+    for (int row = 0; row < column->size; row++) {
+        if (field->type == Type::Double) {
+            fitted->doubles[row] = to_double(column->ints[row]);
+        } else {
+            fitted->texts[row] = column->text(row);
+        }
+    }
+    return fitted;
+}
+
+// Reads one of a query's fields: a column as it is, or else a list, map, or
+// struct, put together from its columns as JSON.
+private final class Source {
+    // `alone` is for a column with one value, or null, in each row.
+    function __construct(private Node node, private LeafReader[] leaves, private bool alone) {}
+
+    // Goes to a row of a group.
+    function open(RowGroup group, int row): void {
+        foreach (this->leaves as index => leaf) {
+            leaf->open(group->chunks[this->node->leaf + index]);
+            if (this->alone) {
+                leaf->skipValues(row);
+            } else {
+                leaf->skipRows(row);
+            }
+        }
+    }
+
+    // How many rows can be read at once.
+    function available(): int {
+        return this->alone ? this->leaves[0]->available() : Reader::ROWS;
+    }
+
+    function read(int rows): Column {
+        if (this->alone) {
+            return this->leaves[0]->read(rows);
+        }
+        Column column = Column::sized(Type::Json, rows);
+        LeafReader first = this->leaves[0];
+        for (int row = 0; row < rows; row++) {
+            if (!this->node->repeated && first->defined() < this->node->defined) {
+                column->setNull(row);
+                this->pass(this->node);
+            } else {
+                column->texts[row] = this->value(this->node);
+            }
+            if (first->more() && first->repeats() != 0) {
+                throw new QueryException("a column has too many values");
+            }
+        }
+        return column;
+    }
+
+    private function first(Node node): LeafReader {
+        return this->leaves[node->leaf - this->node->leaf];
+    }
+
+    // Moves past something that isn't there.
+    private function pass(Node node): void {
+        for (int leaf = 0; leaf < node->leaves; leaf++) {
+            this->leaves[node->leaf - this->node->leaf + leaf]->advance();
+        }
+    }
+
+    private function value(Node node): string {
+        return node->repeated ? "[" + implode(this->items(node, node), ",") + "]" : this->one(node);
+    }
+
+    // What repeats, each time as `element`, which is that or what's in it.
+    private function items(Node repeated, Node element): string[] {
+        LeafReader first = this->first(repeated);
+        string[] items = [];
+        if (first->defined() < repeated->defined) {
+            this->pass(repeated);
+            return items;
+        }
+        while (true) {
+            items[] = this->one(element);
+            if (!first->more() || first->repeats() != repeated->repeats) {
+                return items;
+            }
+        }
+    }
+
+    private function one(Node node): string {
+        LeafReader first = this->first(node);
+        if (first->defined() < node->defined) {
+            this->pass(node);
+            return "null";
+        }
+        if (node->isLeaf()) {
+            string text = first->json();
+            first->advance();
+            return text;
+        }
+        ?Node element = node->element;
+        if (element != null) {
+            return "[" + implode(this->items(node->inside[0], element), ",") + "]";
+        }
+        if (node->isMap) {
+            return this->map(node->inside[0]);
+        }
+        string[] parts = [];
+        foreach (node->inside as inside) {
+            parts[] = json_encode(inside->name) + ":" + this->value(inside);
+        }
+        return "{" + implode(parts, ",") + "}";
+    }
+
+    private function map(Node entry): string {
+        LeafReader first = this->first(entry);
+        string[] parts = [];
+        if (first->defined() < entry->defined) {
+            this->pass(entry);
+            return "{}";
+        }
+        while (true) {
+            string key = this->value(entry->inside[0]);
+            if (!str_starts_with(key, "\"")) {
+                key = json_encode(key);
+            }
+            parts[] = key + ":" + (len(entry->inside) > 1 ? this->value(entry->inside[1]) : "null");
+            if (!first->more() || first->repeats() != entry->repeats) {
+                return "{" + implode(parts, ",") + "}";
+            }
+        }
+    }
+}
+
+// Reads one column's values, a page at a time.
+private final class LeafReader {
+    private Chunk chunk;
+    // Some of the file, from `base` on.
+    private byte[] data = [];
+    private int base = 0;
+    private int step = 0;
+    // Where the next page is, and how many values are in it and after it.
+    private int at = 0;
+    private int left = 0;
+    private ?Column dictionary = null;
+    // The page: how many values it has, and which is next. The levels are
+    // empty if every value is there, or none repeats.
+    private int size = 0;
+    private int next = 0;
+    private int[] defines = [];
+    private int[] repeating = [];
+    // The values, without the ones that are missing if any repeat.
+    private Column values;
+    private int value = 0;
+
+    function __construct(private File file, private Node node, private Values decoder) {
+        this->chunk = new Chunk(0, 0, 0, 0);
+        this->values = new Column(Type::Int);
+    }
+
+    function open(Chunk chunk): void {
+        this->chunk = chunk;
+        this->data = [];
+        this->base = chunk->start;
+        this->at = chunk->start;
+        this->left = chunk->values;
+        this->dictionary = null;
+        this->size = 0;
+        this->next = 0;
+    }
+
+    // For columns with one value in each row.
+
+    function available(): int {
+        if (this->next >= this->size && !this->page(0)) {
+            throw new QueryException("a column has too few values");
+        }
+        return this->size - this->next;
+    }
+
+    function read(int count): Column {
+        int from = this->next;
+        int to = from + count;
+        this->next = to;
+        Column column = new Column(this->values->type);
+        column->size = count;
+        if (column->type == Type::Double) {
+            column->doubles = this->values->doubles[from:to];
+        } else if (column->type->isText()) {
+            column->texts = this->values->texts[from:to];
+        } else {
+            column->ints = this->values->ints[from:to];
+        }
+        if (len(this->values->nulls) > 0) {
+            column->nulls = this->values->nulls[from:to];
+        }
+        return column;
+    }
+
+    function skipValues(int count): void {
+        while (count > 0) {
+            if (this->next >= this->size) {
+                int before = this->left;
+                if (!this->page(count)) {
+                    // Everything that was left is skipped.
+                    if (before < count) {
+                        throw new QueryException("a column has too few values");
+                    }
+                    return;
+                }
+                count -= before - this->left - this->size;
+            }
+            int skipped = min(count, this->size - this->next);
+            this->next += skipped;
+            count -= skipped;
+        }
+    }
+
+    // For columns in lists and structs: moving a value at a time.
+
+    function skipRows(int count): void {
+        while (count > 0) {
+            this->advance();
+            while (this->more() && this->repeats() != 0) {
+                this->advance();
+            }
+            count--;
+        }
+    }
+
+    // Whether there's another value.
+    function more(): bool {
+        while (this->next >= this->size) {
+            if (!this->page(0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function defined(): int {
+        if (!this->more()) {
+            throw new QueryException("a column has too few values");
+        }
+        return len(this->defines) == 0 ? this->node->defined : this->defines[this->next];
+    }
+
+    function repeats(): int {
+        return len(this->repeating) == 0 ? 0 : this->repeating[this->next];
+    }
+
+    function advance(): void {
+        if (this->defined() == this->node->defined) {
+            this->value++;
+        }
+        this->next++;
+    }
+
+    function json(): string {
+        // Without repeats, the values are where their rows are.
+        int at = this->node->repeats == 0 ? this->next : this->value;
+        if (this->node->kind == Kind::Json) {
+            string text = this->values->texts[at];
+            return trim(text) == "" ? "null" : text;
+        }
+        return this->values->json(at);
+    }
+
+    // Reads the next page, after skipping whole ones with up to `skip`
+    // values. False if there are no more.
+    private function page(int skip): bool {
+        while (this->left > 0) {
+            Thrift header = this->header();
+            int packed = header->int(3, -1);
+            int unpacked = header->int(2, -1);
+            if (packed < 0 || unpacked < 0 || packed > this->chunk->end - this->at) {
+                throw new QueryException("a page is damaged");
+            }
+            int body = this->at;
+            this->at += packed;
+            switch (header->int(1, -1)) {
+                case 0, 3:
+                    ?Thrift about = header->field(header->int(1, 0) == 0 ? 5 : 8);
+                    int count = about?->int(1, -1) ?? -1;
+                    if (about == null || count < 0 || count > this->left) {
+                        throw new QueryException("a page is damaged");
+                    }
+                    this->left -= count;
+                    if (count == 0) {
+                        continue;
+                    }
+                    if (count <= skip) {
+                        skip -= count;
+                        continue;
+                    }
+                    this->load(body, packed);
+                    this->size = count;
+                    this->next = 0;
+                    this->value = 0;
+                    if (header->int(1, 0) == 0) {
+                        this->older(about, this->bytes(body, packed), unpacked);
+                    } else {
+                        this->newer(about, this->bytes(body, packed), unpacked);
+                    }
+                    return true;
+                case 2:
+                    ?Thrift about = header->field(7);
+                    int count = about?->int(1, -1) ?? -1;
+                    if (count < 0) {
+                        throw new QueryException("a page is damaged");
+                    }
+                    this->load(body, packed);
+                    byte[] data = decompress(this->bytes(body, packed), this->chunk->codec, unpacked);
+                    this->dictionary = this->decoder->decode(this->node, data, 0, count, 0);
+                default:
+                    // An index, which isn't needed.
+            }
+        }
+        return false;
+    }
+
+    private function header(): Thrift {
+        int rest = this->chunk->end - this->at;
+        if (rest <= 0) {
+            throw new QueryException("a column has too few values");
+        }
+        this->load(this->at, min(rest, 1024));
+        Thrift header = new Thrift();
+        try {
+            header = Thrift::read(this->data, this->at - this->base);
+        } catch (LogicException e) {
+            // It's longer than that.
+            this->load(this->at, rest);
+            header = Thrift::read(this->data, this->at - this->base);
+        }
+        this->at = this->base + header->to;
+        return header;
+    }
+
+    // Has at least `length` bytes from `at` on in `data`.
+    private function load(int at, int length): void {
+        int end = this->base + len(this->data);
+        if (at >= this->base && at + length <= end) {
+            return;
+        }
+        // More each time, as a query may only want the first few rows.
+        this->step = at == end ? min(this->step * 4, 4194304) : 65536;
+        this->file->seek(at);
+        this->data = read_all(this->file, min(max(length, this->step), this->chunk->end - at));
+        this->base = at;
+    }
+
+    private function bytes(int at, int length): byte[] {
+        return this->data[at - this->base:at - this->base + length];
+    }
+
+    // A page of the first version of the format.
+    private function older(Thrift about, byte[] packed, int size): void {
+        byte[] data = decompress(packed, this->chunk->codec, size);
+        int at = 0;
+        this->repeating = [];
+        this->defines = [];
+        if (this->node->repeats > 0) {
+            this->checkLevels(about->int(4, 3));
+            int length = little_endian(data, 0, 4);
+            this->repeating = hybrid(data, 4, 4 + length, bits_for(this->node->repeats), this->size);
+            at = 4 + length;
+        }
+        if (this->node->defined > 0) {
+            this->checkLevels(about->int(3, 3));
+            int length = little_endian(data, at, 4);
+            this->define(data, at + 4, at + 4 + length);
+            at += 4 + length;
+        }
+        this->fill(data, at, about->int(2, -1));
+    }
+
+    private function checkLevels(int encoding): void {
+        if (encoding != 3) {
+            throw new QueryException("it has an encoding that peeq can't read, number " + to_string(encoding));
+        }
+    }
+
+    // A page of the second version, where the levels aren't compressed.
+    private function newer(Thrift about, byte[] packed, int size): void {
+        int definesLength = about->int(5, 0);
+        int repeatsLength = about->int(6, 0);
+        int at = definesLength + repeatsLength;
+        if (definesLength < 0 || repeatsLength < 0 || at > len(packed) || at > size) {
+            throw new QueryException("a page is damaged");
+        }
+        this->repeating = [];
+        this->defines = [];
+        if (this->node->repeats > 0) {
+            this->repeating = hybrid(packed, 0, repeatsLength, bits_for(this->node->repeats), this->size);
+        }
+        if (this->node->defined > 0) {
+            this->define(packed, repeatsLength, at);
+        }
+        byte[] data = packed[at:];
+        // A page of nulls has nothing to decompress.
+        if (about->int(7, 1) == 1 && len(data) > 0) {
+            data = decompress(data, this->chunk->codec, size - at);
+        }
+        this->fill(data, 0, about->int(4, -1));
+    }
+
+    private function define(byte[] data, int at, int end): void {
+        if (!is_run(data, at, this->node->defined, this->size)) {
+            this->defines = hybrid(data, at, end, bits_for(this->node->defined), this->size);
+        }
+    }
+
+    // Decodes the page's values.
+    private function fill(byte[] data, int at, int encoding): void {
+        int there = this->size;
+        if (len(this->defines) > 0) {
+            there = 0;
+            int all = this->node->defined;
+            foreach (this->defines as level) {
+                there += level == all ? 1 : 0;
+            }
+        }
+        if (there == 0) {
+            this->values = Column::sized(this->node->kind->type(), 0);
+        } else if (encoding == 2 || encoding == 8) {
+            ?Column dictionary = this->dictionary;
+            if (dictionary == null) {
+                throw new QueryException("a page is damaged");
+            }
+            this->values = look_up(dictionary, hybrid(data, at + 1, len(data), to_int(data[at]), there));
+        } else {
+            this->values = this->decoder->decode(this->node, data, at, there, encoding);
+        }
+        if (this->node->repeats == 0 && there < this->size) {
+            this->spread();
+        }
+    }
+
+    // Puts nulls where values are missing.
+    private function spread(): void {
+        Column from = this->values;
+        Column to = Column::sized(from->type, this->size);
+        to->nulls = new bool[this->size];
+        int all = this->node->defined;
+        int value = 0;
+        foreach (this->defines as row => level) {
+            if (level != all) {
+                to->nulls[row] = true;
+                continue;
+            }
+            if (from->type == Type::Double) {
+                to->doubles[row] = from->doubles[value];
+            } else if (from->type->isText()) {
+                to->texts[row] = from->texts[value];
+            } else {
+                to->ints[row] = from->ints[value];
+            }
+            if (len(from->nulls) > 0 && from->nulls[value]) {
+                to->nulls[row] = true;
+            }
+            value++;
+        }
+        this->values = to;
+    }
+}
+
+private function look_up(Column dictionary, int[] indexes): Column {
+    int count = len(indexes);
+    Column column = Column::sized(dictionary->type, count);
+    if (column->type == Type::Double) {
+        for (int index = 0; index < count; index++) {
+            column->doubles[index] = dictionary->doubles[indexes[index]];
+        }
+    } else if (column->type->isText()) {
+        for (int index = 0; index < count; index++) {
+            column->texts[index] = dictionary->texts[indexes[index]];
+        }
+    } else {
+        for (int index = 0; index < count; index++) {
+            column->ints[index] = dictionary->ints[indexes[index]];
+        }
+    }
+    if (len(dictionary->nulls) > 0) {
+        column->nulls = new bool[count];
+        for (int index = 0; index < count; index++) {
+            column->nulls[index] = dictionary->nulls[indexes[index]];
+        }
+    }
+    return column;
+}
+
+// How many bits the numbers up to `most` need.
+private function bits_for(int most): int {
+    int bits = 0;
+    while (most > 0) {
+        most = most >> 1;
+        bits++;
+    }
+    return bits;
+}

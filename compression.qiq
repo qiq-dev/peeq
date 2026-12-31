@@ -1,0 +1,187 @@
+// Decompresses the formats that Parquet files use: Snappy, LZ4, and gzip, and
+// Zstandard in zstd.qiq.
+import QueryException from "./errors";
+import unzstd from "./zstd";
+import gzdecode from "std/compress";
+
+// Copies `length` bytes of `to` from `distance` bytes back to `at`. The two
+// may overlap: a distance of 1 repeats a byte.
+function copy_back(byte[] to, int at, int distance, int length): void {
+    if (distance <= 0 || distance > at || at + length > len(to)) {
+        throw new QueryException("the compressed data is damaged");
+    }
+    int from = at - distance;
+    for (int index = 0; index < length; index++) {
+        to[at + index] = to[from + index];
+    }
+}
+
+function copy_bytes(byte[] from, int start, byte[] to, int at, int length): void {
+    if (start + length > len(from) || at + length > len(to)) {
+        throw new QueryException("the compressed data is damaged");
+    }
+    for (int index = 0; index < length; index++) {
+        to[at + index] = from[start + index];
+    }
+}
+
+// Decompresses data that a Parquet file says has `size` bytes, with the
+// codec it names by number.
+function decompress(byte[] data, int codec, int size): byte[] {
+    byte[] result = [];
+    switch (codec) {
+        case 0:
+            return data;
+        case 1:
+            result = unsnappy(data, size);
+        case 2:
+            try {
+                result = size == 0 ? [] : gzdecode(data);
+            } catch (Exception e) {
+                throw new QueryException("the gzip data is damaged");
+            }
+        case 5:
+            result = unlz4_framed(data, size);
+        case 6:
+            result = unzstd(data, size);
+        case 7:
+            result = unlz4(data, 0, len(data), new byte[size], 0);
+        default:
+            throw new QueryException("it's compressed with " + (codec == 4 ? "Brotli" : codec == 3 ? "LZO" : "codec "
+                + to_string(codec)) + ", which peeq can't read");
+    }
+    if (len(result) != size) {
+        throw new QueryException("the compressed data is damaged");
+    }
+    return result;
+}
+
+private function unsnappy(byte[] data, int size): byte[] {
+    int at = 0;
+    // The size, 7 bits at a time.
+    int stated = 0;
+    int shift = 0;
+    while (at < len(data) && shift < 35) {
+        int b = to_int(data[at]);
+        at++;
+        stated |= (b & 127) << shift;
+        shift += 7;
+        if (b < 128) {
+            break;
+        }
+    }
+    if (stated != size) {
+        throw new QueryException("the compressed data is damaged");
+    }
+    byte[] result = new byte[size];
+    int end = len(data);
+    int written = 0;
+    while (at < end) {
+        int tag = to_int(data[at]);
+        at++;
+        int kind = tag & 3;
+        if (kind == 0) {
+            int length = tag >> 2;
+            if (length >= 60) {
+                int bytes = length - 59;
+                length = 0;
+                for (int index = 0; index < bytes; index++) {
+                    length |= to_int(data[at + index]) << (8 * index);
+                }
+                at += bytes;
+            }
+            length++;
+            copy_bytes(data, at, result, written, length);
+            at += length;
+            written += length;
+            continue;
+        }
+        int length = (tag >> 2) + 1;
+        int distance = 0;
+        if (kind == 1) {
+            length = ((tag >> 2) & 7) + 4;
+            distance = ((tag >> 5) << 8) | to_int(data[at]);
+            at++;
+        } else if (kind == 2) {
+            distance = to_int(data[at]) | (to_int(data[at + 1]) << 8);
+            at += 2;
+        } else {
+            distance = to_int(data[at]) | (to_int(data[at + 1]) << 8) | (to_int(data[at
+                + 2]) << 16) | (to_int(data[at + 3]) << 24);
+            at += 4;
+        }
+        copy_back(result, written, distance, length);
+        written += length;
+    }
+    if (written != size) {
+        throw new QueryException("the compressed data is damaged");
+    }
+    return result;
+}
+
+// Decompresses the LZ4 block at data[from:to] into `result`, from `start`.
+private function unlz4(byte[] data, int from, int to, byte[] result, int start): byte[] {
+    int at = from;
+    int written = start;
+    while (at < to) {
+        int token = to_int(data[at]);
+        at++;
+        int length = token >> 4;
+        if (length == 15) {
+            while (true) {
+                int more = to_int(data[at]);
+                at++;
+                length += more;
+                if (more != 255) {
+                    break;
+                }
+            }
+        }
+        copy_bytes(data, at, result, written, length);
+        at += length;
+        written += length;
+        if (at >= to) {
+            // The last sequence is only literals.
+            break;
+        }
+        int distance = to_int(data[at]) | (to_int(data[at + 1]) << 8);
+        at += 2;
+        length = token & 15;
+        if (length == 15) {
+            while (true) {
+                int more = to_int(data[at]);
+                at++;
+                length += more;
+                if (more != 255) {
+                    break;
+                }
+            }
+        }
+        copy_back(result, written, distance, length + 4);
+        written += length + 4;
+    }
+    return result;
+}
+
+// Parquet's older LZ4: blocks that each follow their size and their
+// compressed size, as Hadoop writes them. Some writers left those out.
+private function unlz4_framed(byte[] data, int size): byte[] {
+    byte[] result = new byte[size];
+    int at = 0;
+    int written = 0;
+    while (at + 8 <= len(data)) {
+        int whole = big_endian(data, at);
+        int packed = big_endian(data, at + 4);
+        if (packed > len(data) - at - 8 || written + whole > size) {
+            return unlz4(data, 0, len(data), new byte[size], 0);
+        }
+        unlz4(data, at + 8, at + 8 + packed, result, written);
+        written += whole;
+        at += 8 + packed;
+    }
+    return written == size ? result : unlz4(data, 0, len(data), new byte[size], 0);
+}
+
+private function big_endian(byte[] data, int at): int {
+    return (to_int(data[at]) << 24) | (to_int(data[at + 1]) << 16) | (to_int(data[at + 2]) << 8) | to_int(data[at + 3]);
+}

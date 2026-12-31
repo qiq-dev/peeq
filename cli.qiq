@@ -9,21 +9,21 @@ function usage(): string {
     return `Usage: peeq [options] <sql>
        peeq [options] <file>
 
-Runs SQL on a CSV or JSON file:
+Runs SQL on CSV, JSON, and Parquet files:
 
   peeq "select country, count(*) from users.csv group by country"
   peeq "select name, total from users.csv u join orders.json o on o.user_id = u.id"
   peeq "select b.title, c.title from data.json:books b, unnest(b.chapters) c"
 
-With just a file, shows its columns and first rows. The file can be gzipped,
-and - is standard input. For an array inside a JSON object, put its name after
+With just a file, shows its columns and first rows. A CSV or JSON file
+can be gzipped, and - is standard input. For an array inside a JSON object, put its name after
 the file's: from data.json:users. Quote a file's name if it has spaces: from 'my file.csv'.
 
   -o, --output <file>      write the rows to a file: .csv, .tsv, .json, or .jsonl
   -f, --format <format>    how to write them: table (the default), csv, tsv,
                            json, or jsonl
   -i, --input <format>     what the file is, if its name and contents don't
-                           say: csv, tsv, json, or jsonl
+                           say: csv, tsv, json, jsonl, or parquet
   -d, --delimiter <char>   what's between a CSV file's fields (default: guessed)
       --no-header          the CSV file's first line isn't the columns' names:
                            call them column1, column2, ...
@@ -105,7 +105,7 @@ private function read_options(string[] args): Options {
                 case "-f", "--format":
                     options->format = one_of(name, given, ["table", "csv", "tsv", "json", "jsonl"]);
                 case "-i", "--input":
-                    options->input = one_of(name, given, ["csv", "tsv", "json", "jsonl"]);
+                    options->input = one_of(name, given, ["csv", "tsv", "json", "jsonl", "parquet"]);
                 case "-d", "--delimiter":
                     options->delimiter = given;
                 default:

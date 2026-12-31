@@ -1,0 +1,161 @@
+// Reads Thrift's compact protocol, which a Parquet file's metadata is in.
+import QueryException from "./errors";
+
+// A value: a number, some bytes, or other values inside a struct or a list.
+final class Thrift {
+    // A number, or 1 or 0 for true or false.
+    public int number = 0;
+    // Where the bytes of a string are in the data.
+    public int from = 0;
+    public int to = 0;
+    // The numbers of a struct's fields, and the values in it. A list has
+    // only values.
+    private int[] ids = [];
+    public Thrift[] inside = [];
+
+    private byte[] data = [];
+
+    // Reads the struct at data[at]. Its `to` is where it ends.
+    static function read(byte[] data, int at): Thrift {
+        ThriftReader reader = new ThriftReader(data, at);
+        Thrift value = reader->struct(0);
+        value->to = reader->at;
+        return value;
+    }
+
+    function add(int id, Thrift value): void {
+        this->ids[] = id;
+        this->inside[] = value;
+    }
+
+    function setBytes(byte[] data, int from, int to): void {
+        this->data = data;
+        this->from = from;
+        this->to = to;
+    }
+
+    // A struct's field, or null if it isn't there.
+    function field(int id): ?Thrift {
+        foreach (this->ids as index => known) {
+            if (known == id) {
+                return this->inside[index];
+            }
+        }
+        return null;
+    }
+
+    function int(int id, int missing): int {
+        return this->field(id)?->number ?? missing;
+    }
+
+    function list(int id): Thrift[] {
+        return this->field(id)?->inside ?? [];
+    }
+
+    function text(int id): string {
+        ?Thrift value = this->field(id);
+        return value == null ? "" : bytes_to_string(value->data[value->from:value->to]);
+    }
+}
+
+private final class ThriftReader {
+    function __construct(private byte[] data, public int at) {}
+
+    private function next(): int {
+        int b = to_int(this->data[this->at]);
+        this->at++;
+        return b;
+    }
+
+    private function varint(): int {
+        int value = 0;
+        for (int shift = 0; shift < 70; shift += 7) {
+            int b = this->next();
+            value |= (b & 127) << shift;
+            if (b < 128) {
+                return value;
+            }
+        }
+        throw new QueryException("the metadata is damaged");
+    }
+
+    private function zigzag(): int {
+        int value = this->varint();
+        return ((value >> 1) & 9223372036854775807) ^ -(value & 1);
+    }
+
+    function struct(int depth): Thrift {
+        if (depth > 32) {
+            throw new QueryException("the metadata is damaged");
+        }
+        Thrift result = new Thrift();
+        int id = 0;
+        while (true) {
+            int header = this->next();
+            if (header == 0) {
+                return result;
+            }
+            // The number is how much more than the last one's it is, or 0
+            // if it's written in full.
+            id = header >> 4 == 0 ? this->zigzag() : id + (header >> 4);
+            int type = header & 15;
+            if (type <= 2) {
+                Thrift flag = new Thrift();
+                flag->number = type == 1 ? 1 : 0;
+                result->add(id, flag);
+            } else {
+                result->add(id, this->value(type, depth));
+            }
+        }
+    }
+
+    private function value(int type, int depth): Thrift {
+        Thrift result = new Thrift();
+        switch (type) {
+            case 1, 2, 3:
+                result->number = this->next();
+            case 4, 5, 6:
+                result->number = this->zigzag();
+            case 7:
+                this->skip(8);
+            case 8:
+                int length = this->varint();
+                int from = this->at;
+                this->skip(length);
+                result->setBytes(this->data, from, this->at);
+            case 9, 10:
+                int header = this->next();
+                int count = header >> 4 == 15 ? this->varint() : header >> 4;
+                if (count < 0 || count > len(this->data) - this->at) {
+                    throw new OutOfRangeException("a list is cut short");
+                }
+                for (int index = 0; index < count; index++) {
+                    result->inside[] = this->value(header & 15, depth + 1);
+                }
+            case 11:
+                int count = this->varint();
+                int types = count == 0 ? 0 : this->next();
+                if (count < 0 || count > len(this->data) - this->at) {
+                    throw new OutOfRangeException("a map is cut short");
+                }
+                for (int index = 0; index < count; index++) {
+                    this->value(types >> 4, depth + 1);
+                    this->value(types & 15, depth + 1);
+                }
+            case 12:
+                return this->struct(depth + 1);
+            case 13:
+                this->skip(16);
+            default:
+                throw new QueryException("the metadata is damaged");
+        }
+        return result;
+    }
+
+    private function skip(int length): void {
+        if (length < 0 || length > len(this->data) - this->at) {
+            throw new OutOfRangeException("a value is cut short");
+        }
+        this->at += length;
+    }
+}

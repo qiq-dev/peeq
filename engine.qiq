@@ -3,7 +3,7 @@ import QueryException, RecordException from "./errors";
 import Column, Type, Batch from "./column";
 import Select from "./syntax";
 import Source, Piece, close_sources from "./source";
-import Reader, MisfitException, NewKeyException from "./reader";
+import Reader, BatchReader, MisfitException, NewKeyException from "./reader";
 import Plan, AggregateCall, make_plan, UnknownColumnException from "./planner";
 import Groups from "./groups";
 import Node from "./nodes";
@@ -209,7 +209,7 @@ private function read_joined(Plan plan, Source[] sources): ?(Joined[]) {
         Source source = sources[step->table->source];
         Part part = new Part([]);
         guard(part, function(): void {
-            Reader reader = source->reader(new Piece(source->start, Reader::END, false), step->table->fields,
+            BatchReader reader = source->reader(new Piece(source->start, Reader::END, false), step->table->fields,
                 step->table->every);
             while (true) {
                 ?Batch batch = reader->next();
@@ -311,7 +311,7 @@ private function read_piece(Plan plan, Source source, Joined[] joined, Piece pie
     try {
         guard(part, function(): void {
             Pipeline pipeline = new Pipeline(plan, joined, part, writer, file);
-            Reader reader = source->reader(piece, plan->first->fields, plan->first->every);
+            BatchReader reader = source->reader(piece, plan->first->fields, plan->first->every);
             bool first = true;
             while (!pipeline->done) {
                 ?Batch batch = reader->next();

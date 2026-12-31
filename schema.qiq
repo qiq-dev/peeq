@@ -1,0 +1,342 @@
+// What a Parquet file has in it: its columns and where their values are.
+import QueryException from "./errors";
+import Type from "./column";
+import Shape from "./json";
+import Thrift from "./thrift";
+import little_endian from "./encodings";
+import File, filesize from "std/file";
+import min from "std/math";
+
+// What a column's values mean, which decides how they're shown.
+enum Kind {
+    case Group;
+    case Bool;
+    case Int;
+    // 32 and 64 bits without a sign.
+    case Unsigned;
+    case Huge;
+    case Double;
+    case Half;
+    case Decimal;
+    case Date;
+    case Time;
+    case Timestamp;
+    case Text;
+    case Json;
+    case Uuid;
+    // Bytes that the file doesn't say are text, though they often are.
+    case Unknown;
+    // Bytes that aren't text.
+    case Bytes;
+
+    function type(): Type {
+        switch (this) {
+            case Kind::Bool:
+                return Type::Bool;
+            case Kind::Int, Kind::Unsigned, Kind::Huge:
+                return Type::Int;
+            case Kind::Double, Kind::Half, Kind::Decimal:
+                return Type::Double;
+            case Kind::Group, Kind::Json:
+                return Type::Json;
+            default:
+                return Type::Text;
+        }
+    }
+}
+
+// A column, or a group of them: a struct, a list, or a map.
+final class Node {
+    public string name = "";
+    public Kind kind = Kind::Group;
+    // Whether each value may be missing, or there may be any number of them.
+    public bool optional = false;
+    public bool repeated = false;
+    // How the values are stored, by Parquet's number for it, and how many
+    // bytes each has if that's fixed.
+    public int storage = -1;
+    public int length = 0;
+    // For decimals, how many digits come after the point. For times, how
+    // many units there are in a second.
+    public int scale = 0;
+    public int unit = 1;
+    public Node[] inside = [];
+    public bool isMap = false;
+    // What a list's elements are.
+    public ?Node element = null;
+    // The definition level of a value that's there, and the repetition level
+    // of one that repeats this.
+    public int defined = 0;
+    public int repeats = 0;
+    // The first column in this, and how many there are.
+    public int leaf = 0;
+    public int leaves = 0;
+
+    function isLeaf(): bool {
+        return this->storage >= 0;
+    }
+
+    function find(string name): ?Node {
+        foreach (this->inside as node) {
+            if (node->name == name) {
+                return node;
+            }
+        }
+        return null;
+    }
+
+    // Describes one of these, whether or not they repeat.
+    function describe(Shape shape): void {
+        shape->type = this->kind->type();
+        ?Node element = this->element;
+        if (element != null) {
+            Shape inside = new Shape([""]);
+            element->describe(inside);
+            shape->element = inside;
+        } else if (!this->isMap) {
+            foreach (this->inside as node) {
+                string[] path = shape->path[:];
+                path[] = node->name;
+                Shape inside = new Shape(path);
+                if (node->repeated) {
+                    Shape one = new Shape([""]);
+                    node->describe(one);
+                    inside->type = Type::Json;
+                    inside->element = one;
+                } else {
+                    node->describe(inside);
+                }
+                shape->names[] = node->name;
+                shape->inside[] = inside;
+            }
+        }
+    }
+}
+
+// Where a column's values are, for some of the rows.
+final class Chunk {
+    function __construct(public int start, public int end, public int values, public int codec) {}
+}
+
+final class RowGroup {
+    public Chunk[] chunks = [];
+
+    // `start` is the number of the first row.
+    function __construct(public int start, public int rows) {}
+}
+
+final class ParquetFile {
+    public Node root;
+    public Node[] leaves = [];
+    public RowGroup[] groups = [];
+    public int rows = 0;
+    private Thrift[] elements = [];
+    private int next = 0;
+
+    // `name` is what messages call the file.
+    function __construct(public string name, public string path) {
+        this->root = new Node();
+        try {
+            this->read();
+        } catch (QueryException e) {
+            throw new QueryException(name + ": " + e->getMessage());
+        } catch (LogicException e) {
+            throw new QueryException(name + ": the Parquet file is damaged");
+        } catch (InvalidUtf8Exception e) {
+            throw new QueryException(name + ": the Parquet file is damaged");
+        }
+    }
+
+    private function read(): void {
+        int size = filesize(this->path);
+        File file = File::open(this->path);
+        if (size < 12) {
+            throw new QueryException("the Parquet file is cut short");
+        }
+        file->seek(size - 8);
+        byte[] tail = read_all(file, 8);
+        if (tail[4:] != [80, 65, 82, 49]) {
+            throw new QueryException("the Parquet file is cut short");
+        }
+        int length = little_endian(tail, 0, 4);
+        if (length > size - 12) {
+            throw new QueryException("the Parquet file is damaged");
+        }
+        file->seek(size - 8 - length);
+        byte[] footer = read_all(file, length);
+        file->close();
+        Thrift meta = Thrift::read(footer, 0);
+
+        this->elements = meta->list(2);
+        this->root = this->node(0, 0, 0);
+        this->root->optional = false;
+        foreach (meta->list(4) as group) {
+            RowGroup rows = new RowGroup(this->rows, group->int(3, 0));
+            Thrift[] columns = group->list(1);
+            if (rows->rows < 0 || len(columns) != len(this->leaves)) {
+                throw new QueryException("the Parquet file is damaged");
+            }
+            foreach (columns as column) {
+                ?Thrift about = column->field(3);
+                if (about == null || column->field(8) != null) {
+                    throw new QueryException("the Parquet file is encrypted");
+                }
+                if (column->field(1) != null) {
+                    throw new QueryException("the Parquet file keeps its data in other files");
+                }
+                int start = about->int(9, 0);
+                int dictionary = about->int(11, 0);
+                if (dictionary > 0 && dictionary < start) {
+                    start = dictionary;
+                }
+                int end = start + about->int(7, 0);
+                if (start < 0 || end < start || end > size) {
+                    throw new QueryException("the Parquet file is damaged");
+                }
+                // Some older writers left the dictionary's header out of the
+                // size.
+                end = min(end + 100, size - 8 - length);
+                rows->chunks[] = new Chunk(start, end, about->int(5, 0), about->int(4, 0));
+            }
+            this->groups[] = rows;
+            this->rows += rows->rows;
+        }
+    }
+
+    // The next element of the schema, with what's inside it.
+    private function node(int defined, int repeats, int depth): Node {
+        if (depth > 64) {
+            throw new QueryException("the Parquet file is damaged");
+        }
+        Thrift element = this->elements[this->next];
+        this->next++;
+        Node node = new Node();
+        node->name = element->text(4);
+        int repetition = depth == 0 ? 0 : element->int(3, 0);
+        node->optional = repetition == 1;
+        node->repeated = repetition == 2;
+        node->defined = defined + (repetition == 0 ? 0 : 1);
+        node->repeats = repeats + (repetition == 2 ? 1 : 0);
+        node->leaf = len(this->leaves);
+        int count = element->int(5, 0);
+        if (count == 0 && depth > 0) {
+            node->storage = element->int(1, -1);
+            node->length = element->int(2, 0);
+            node->leaves = 1;
+            if (node->storage < 0 || node->storage > 7 || node->length < 0) {
+                throw new QueryException("the Parquet file is damaged");
+            }
+            this->interpret(node, element);
+            this->leaves[] = node;
+            return node;
+        }
+        map[string, bool] used = {};
+        for (int index = 0; index < count; index++) {
+            Node inside = this->node(node->defined, node->repeats, depth + 1);
+            string name = inside->name;
+            for (int number = 2; map_key_exists(used, inside->name); number++) {
+                inside->name = f"{name}_{number}";
+            }
+            used[inside->name] = true;
+            node->inside[] = inside;
+        }
+        node->leaves = len(this->leaves) - node->leaf;
+        if (node->leaves == 0 && depth > 0) {
+            throw new QueryException("the column " + node->name + " has nothing in it");
+        }
+        this->arrange(node, element);
+        return node;
+    }
+
+    // Works out whether a group is a list or a map.
+    private function arrange(Node node, Thrift element): void {
+        int older = element->int(6, -1);
+        ?Thrift logical = element->field(10);
+        if (len(node->inside) != 1 || !node->inside[0]->repeated) {
+            return;
+        }
+        Node repeated = node->inside[0];
+        if (older == 1 || older == 2 || logical?->field(2) != null) {
+            node->isMap = !repeated->isLeaf() && len(repeated->inside) <= 2;
+        } else if (older == 3 || logical?->field(3) != null) {
+            // The element is usually in a group of its own, but older files
+            // may leave that out.
+            bool direct = repeated->isLeaf() || len(repeated->inside) != 1 || repeated->inside[0]->repeated
+                || repeated->name == "array" || repeated->name == node->name + "_tuple";
+            node->element = direct ? repeated : repeated->inside[0];
+        }
+    }
+
+    private function interpret(Node node, Thrift element): void {
+        int older = element->int(6, -1);
+        ?Thrift logical = element->field(10);
+        switch (node->storage) {
+            case 0:
+                node->kind = Kind::Bool;
+            case 1, 2:
+                node->kind = Kind::Int;
+                ?Thrift integer = logical?->field(10);
+                bool plain = integer != null && integer->int(2, 1) == 0;
+                if (older == 13 || (plain && node->storage == 1)) {
+                    node->kind = Kind::Unsigned;
+                } else if (older == 14 || plain) {
+                    node->kind = Kind::Huge;
+                } else if (older == 6 || logical?->field(6) != null) {
+                    node->kind = Kind::Date;
+                } else if (older == 7 || older == 8 || logical?->field(7) != null) {
+                    node->kind = Kind::Time;
+                    node->unit = unit_of(logical?->field(7), older == 7);
+                } else if (older == 9 || older == 10 || logical?->field(8) != null) {
+                    node->kind = Kind::Timestamp;
+                    node->unit = unit_of(logical?->field(8), older == 9);
+                }
+            case 3:
+                node->kind = Kind::Timestamp;
+            case 4, 5:
+                node->kind = Kind::Double;
+            case 6:
+                node->kind = older == 19 || logical?->field(12) != null ? Kind::Json : older == 0 || older == 4
+                    || logical?->field(1) != null || logical?->field(4) != null ? Kind::Text : Kind::Unknown;
+            default:
+                node->kind = logical?->field(14) != null
+                    && node->length == 16 ? Kind::Uuid : logical?->field(15) != null
+                    && node->length == 2 ? Kind::Half : Kind::Bytes;
+        }
+        ?Thrift decimal = logical?->field(5);
+        if (older == 5 || decimal != null) {
+            node->scale = decimal?->int(1, 0) ?? element->int(7, 0);
+            int precision = decimal?->int(2, 0) ?? element->int(8, 0);
+            if (node->scale < 0 || node->scale > 300) {
+                throw new QueryException("the Parquet file is damaged");
+            }
+            bool whole = node->scale == 0 && precision <= 18;
+            if (node->storage == 1 || node->storage == 2) {
+                node->kind = whole ? Kind::Int : Kind::Decimal;
+            } else if (node->storage >= 6) {
+                node->kind = Kind::Decimal;
+            }
+        }
+    }
+}
+
+// How many of a time's units there are in a second.
+private function unit_of(?Thrift time, bool millis): int {
+    ?Thrift unit = time?->field(2);
+    if (unit == null) {
+        return millis ? 1000 : 1000000;
+    }
+    return unit->field(1) != null ? 1000 : unit->field(3) != null ? 1000000000 : 1000000;
+}
+
+// The next `length` bytes of a file, which must have them.
+function read_all(File file, int length): byte[] {
+    byte[] data = file->read(length);
+    while (len(data) < length) {
+        byte[] more = file->read(length - len(data));
+        if (len(more) == 0) {
+            throw new QueryException("the Parquet file is cut short");
+        }
+        array_splice(data, len(data), 0, more);
+    }
+    return data;
+}

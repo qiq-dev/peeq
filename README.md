@@ -1,6 +1,6 @@
 # peeq
 
-SQL for CSV and JSON files: on the command line, or as a library in your own [qiq](https://qiq-lang.com/) programs. It's one 2 MB program that needs nothing else installed, no database, and no import step.
+SQL for CSV, JSON, and Parquet files: on the command line, or as a library in your own [qiq](https://qiq-lang.com/) programs. It's one 3 MB program that needs nothing else installed, no database, and no import step.
 
 ```sh
 peeq "select country, count(*) as users, avg(age) from users.csv group by country order by users desc"
@@ -42,7 +42,7 @@ qiq build main.qiq -o peeq
 
 ## Files
 
-peeq reads CSV, TSV, JSON (an array of objects), and JSON Lines, gzipped or not. It goes by the file's name, or by its contents if the name doesn't say. `-` is standard input. Quote a name that has spaces: `from 'my file.csv'`.
+peeq reads CSV, TSV, JSON (an array of objects), and JSON Lines, gzipped or not, and Parquet. It goes by the file's name, or by its contents if the name doesn't say. `-` is standard input. Quote a name that has spaces: `from 'my file.csv'`.
 
 **CSV.** The first line is the columns' names, unless you say `--no-header`. The delimiter is guessed from `,`, tab, `;`, and `|`. An empty field is null. Text that isn't UTF-8 is read as Latin-1.
 
@@ -51,6 +51,14 @@ peeq reads CSV, TSV, JSON (an array of objects), and JSON Lines, gzipped or not.
 **Arrays inside JSON.** If the rows are in an array inside an object, name it after the file: `from data.json:users`, or `from data.json:result.users` for one that's further in. `peeq data.json` lists the arrays a file has.
 
 **JSON.** `user.name` is the key `name` in the object `user`. An object or array is a `json` value: it can be selected and written out again as JSON.
+
+**Parquet.** The types come from the file, and only the columns that a query uses are read. Structs work as JSON objects do (`user.name`), lists as arrays, and maps as objects.
+
+- Dates and times are text, such as `2026-12-31` and `2026-12-31 10:00:00.5`. Times with a time zone are in UTC.
+- Decimals are `double`, so ones with more than 15 digits are rounded. NaN and infinity are null.
+- Binary values that aren't text are written as hex.
+- It reads files compressed with Snappy, gzip, Zstandard, and LZ4, but not Brotli or LZO, or encrypted files.
+- It can't write Parquet files yet.
 
 ## SQL
 
@@ -89,7 +97,7 @@ The order of a join's rows isn't fixed unless there's an `ORDER BY`.
 
 ### Arrays inside rows
 
-`UNNEST` makes a row of each element of a JSON array:
+`UNNEST` makes a row of each element of a JSON array, or of a list in a Parquet file:
 
 ```sql
 select b.title, c.title as chapter
@@ -108,7 +116,7 @@ It doesn't do subqueries or window functions, and it can't change a file with `I
 | --- | --- |
 | `-o`, `--output <file>` | Writes the rows to a `.csv`, `.tsv`, `.json`, or `.jsonl` file. It may be the one that's read: it's replaced once the query has finished |
 | `-f`, `--format <format>` | Writes them as `table` (the default), `csv`, `tsv`, `json`, or `jsonl` |
-| `-i`, `--input <format>` | Says what the file is: `csv`, `tsv`, `json`, or `jsonl` |
+| `-i`, `--input <format>` | Says what the file is: `csv`, `tsv`, `json`, `jsonl`, or `parquet` |
 | `-d`, `--delimiter <char>` | Says what's between a CSV file's fields |
 | `--no-header` | The first line isn't names: the columns are `column1`, `column2`, and so on |
 | `-j`, `--jobs <count>` | How many processes to use (default: one per core) |
@@ -175,7 +183,18 @@ Against [DuckDB](https://duckdb.org/) 1.4.3, the fastest tool of this kind that 
 
 The CSV file has 5 million rows (293 MB) and the JSON Lines file 2 million (255 MB). Both are made up, and were already in the disk cache. Each time is the best of five.
 
-DuckDB does far more, and is much quicker when there are many groups. Joining 5 million rows to 200,000 users and their 50 teams took peeq 0.52 s and DuckDB 0.34 s. peeq is 2 MB to its 57 MB, and starts faster.
+DuckDB does far more, and is much quicker when there are many groups. Joining 5 million rows to 200,000 users and their 50 teams took peeq 0.52 s and DuckDB 0.34 s. peeq is 3 MB to its 57 MB, and starts faster.
+
+On a Parquet file with the same 5 million rows (51 MB, written by pyarrow with Snappy):
+
+| Query | peeq | DuckDB |
+| --- | ---: | ---: |
+| Count the rows | 0.004 s | 0.010 s |
+| Group them into 8 groups | 0.10 s | 0.07 s |
+| Find one row, with all its columns | 0.22 s | 0.08 s |
+| Group them into 200,000 groups | 0.71 s | 0.21 s |
+
+DuckDB skips the parts of a Parquet file that can't match a `WHERE`, which peeq doesn't do yet.
 
 A large file is shared among processes, except for a gzipped one, or a JSON array that doesn't start each object on a new line.
 

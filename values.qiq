@@ -1,0 +1,366 @@
+// Turns what a Parquet file stores into the values that a query sees.
+import QueryException from "./errors";
+import Column, Type from "./column";
+import Node, Kind from "./schema";
+import Spans, Deltas, hybrid, little_endian, unpack, unsplit from "./encodings";
+import text_of from "./reader";
+
+final class Values {
+    // 2 to the power of each exponent that a double can have.
+    private double[] powers;
+    // "00" to "99".
+    private string[] pairs = [];
+    // The last day that was written out, as many values in a row tend to
+    // share it.
+    private int day = -9223372036854775807;
+    private string date = "";
+
+    function __construct() {
+        this->powers = new double[2047];
+        double power = 1;
+        for (int step = 0; step < 1074; step++) {
+            power = power / 2.0;
+        }
+        this->powers[0] = power;
+        for (int exponent = 1; exponent < 2047; exponent++) {
+            this->powers[exponent] = power;
+            power = power * 2.0;
+        }
+        for (int number = 0; number < 100; number++) {
+            this->pairs[] = to_string(number / 10) + to_string(number % 10);
+        }
+    }
+
+    // The `count` values of a page that start at data[at].
+    function decode(Node node, byte[] data, int at, int count, int encoding): Column {
+        if (encoding == 9) {
+            int length = node->storage == 1 || node->storage == 4 ? 4 : node->storage == 7 ? node->length : 8;
+            data = unsplit(data, at, length, count);
+            at = 0;
+            encoding = 0;
+        }
+        switch (node->storage) {
+            case 0:
+                Column flags = new Column(Type::Bool);
+                flags->size = count;
+                if (encoding == 3) {
+                    flags->ints = hybrid(data, at + 4, len(data), 1, count);
+                } else if (encoding == 0) {
+                    flags->ints = new int[count];
+                    if (at + count / 8 > len(data)) {
+                        throw new QueryException("a page is cut short");
+                    }
+                    unpack(data, at, 1, flags->ints, 0, count);
+                } else {
+                    unknown(encoding);
+                }
+                return flags;
+            case 1, 2:
+                int[] numbers = [];
+                if (encoding == 5) {
+                    Deltas deltas = new Deltas(data, at, count);
+                    numbers = deltas->values;
+                    if (node->storage == 1) {
+                        for (int index = 0; index < count; index++) {
+                            numbers[index] = (numbers[index] << 32) >> 32;
+                        }
+                    }
+                } else if (encoding == 0) {
+                    numbers = node->storage == 1 ? plain_32(data, at, count) : plain_64(data, at, count);
+                } else {
+                    unknown(encoding);
+                }
+                return this->fromInts(node, numbers);
+            case 4, 5:
+                if (encoding != 0) {
+                    unknown(encoding);
+                }
+                return node->storage == 4 ? this->floats(data, at, count) : this->doubles(data, at, count);
+            default:
+                return this->fromSpans(node, spans(node, data, at, count, encoding));
+        }
+    }
+
+    private function fromInts(Node node, int[] numbers): Column {
+        int count = len(numbers);
+        switch (node->kind) {
+            case Kind::Unsigned:
+                for (int index = 0; index < count; index++) {
+                    numbers[index] = numbers[index] & 4294967295;
+                }
+            case Kind::Huge:
+                bool fits = true;
+                foreach (numbers as number) {
+                    fits = fits && number >= 0;
+                }
+                if (!fits) {
+                    // Past the largest int: only a double holds it.
+                    Column large = Column::sized(Type::Double, count);
+                    foreach (numbers as index => number) {
+                        large->doubles[index] = to_double((number >> 1) & 9223372036854775807) * 2.0
+                            + to_double(number & 1);
+                    }
+                    return large;
+                }
+            case Kind::Decimal:
+                Column decimals = Column::sized(Type::Double, count);
+                double divisor = power_of_ten(node->scale);
+                for (int index = 0; index < count; index++) {
+                    decimals->doubles[index] = to_double(numbers[index]) / divisor;
+                }
+                return decimals;
+            case Kind::Date:
+                Column dates = Column::sized(Type::Text, count);
+                for (int index = 0; index < count; index++) {
+                    dates->texts[index] = this->dateText(numbers[index]);
+                }
+                return dates;
+            case Kind::Time:
+                Column times = Column::sized(Type::Text, count);
+                for (int index = 0; index < count; index++) {
+                    times->texts[index] = this->timeText(numbers[index], node->unit);
+                }
+                return times;
+            case Kind::Timestamp:
+                Column moments = Column::sized(Type::Text, count);
+                int day = 86400 * node->unit;
+                for (int index = 0; index < count; index++) {
+                    int rest = numbers[index] % day;
+                    int days = numbers[index] / day - (rest < 0 ? 1 : 0);
+                    moments->texts[index] = this->dateText(days) + " "
+                        + this->timeText(rest < 0 ? rest + day : rest, node->unit);
+                }
+                return moments;
+            default:
+        }
+        Column column = new Column(Type::Int);
+        column->ints = numbers;
+        column->size = count;
+        return column;
+    }
+
+    private function fromSpans(Node node, Spans spans): Column {
+        byte[] data = spans->data;
+        int count = len(spans->from);
+        Column column = Column::sized(node->kind->type(), count);
+        for (int index = 0; index < count; index++) {
+            int from = spans->from[index];
+            int to = spans->to[index];
+            switch (node->kind) {
+                case Kind::Text, Kind::Json:
+                    column->texts[index] = text_of(data, from, to);
+                case Kind::Decimal:
+                    column->doubles[index] = big_number(data, from, to) / power_of_ten(node->scale);
+                case Kind::Half:
+                    int bits = little_endian(data, from, 2);
+                    int exponent = (bits >> 10) & 31;
+                    if (exponent == 31) {
+                        column->setNull(index);
+                    } else {
+                        double size = to_double(exponent == 0 ? bits & 1023 : (bits & 1023) | 1024)
+                            * this->powers[(exponent == 0 ? 1 : exponent) + 1050];
+                        column->doubles[index] = bits >= 32768 ? -size : size;
+                    }
+                case Kind::Timestamp:
+                    // The older form: nanoseconds, and then the day number
+                    // that astronomers use.
+                    int days = ((little_endian(data, from + 8, 4) << 32) >> 32) - 2440588;
+                    int time = little_endian(data, from, 8);
+                    int rest = time % 86400000000000;
+                    days += time / 86400000000000 - (rest < 0 ? 1 : 0);
+                    column->texts[index] = this->dateText(days) + " "
+                        + this->timeText(rest < 0 ? rest + 86400000000000 : rest, 1000000000);
+                case Kind::Unknown:
+                    try {
+                        column->texts[index] = bytes_to_string(data[from:to]);
+                    } catch (InvalidUtf8Exception e) {
+                        column->texts[index] = hex(data, from, to);
+                    }
+                case Kind::Uuid:
+                    string text = hex(data, from, to);
+                    column->texts[index] = f"{text[:8]}-{text[8:12]}-{text[12:16]}-{text[16:20]}-{text[20:]}";
+                default:
+                    column->texts[index] = hex(data, from, to);
+            }
+        }
+        return column;
+    }
+
+    private function doubles(byte[] data, int at, int count): Column {
+        if (count * 8 > len(data) - at) {
+            throw new QueryException("a page is cut short");
+        }
+        Column column = Column::sized(Type::Double, count);
+        double[] doubles = column->doubles;
+        double[] powers = this->powers;
+        int[] numbers = plain_64(data, at, count);
+        for (int index = 0; index < count; index++) {
+            int bits = numbers[index];
+            int exponent = (bits >> 52) & 2047;
+            int digits = bits & 4503599627370495;
+            if (exponent == 2047) {
+                // Infinity, or not a number.
+                column->setNull(index);
+                continue;
+            }
+            double size = to_double(exponent == 0 ? digits : digits | 4503599627370496) * powers[exponent];
+            doubles[index] = bits < 0 ? -size : size;
+        }
+        return column;
+    }
+
+    private function floats(byte[] data, int at, int count): Column {
+        Column column = Column::sized(Type::Double, count);
+        double[] doubles = column->doubles;
+        double[] powers = this->powers;
+        int[] numbers = plain_32(data, at, count);
+        for (int index = 0; index < count; index++) {
+            int bits = numbers[index];
+            int exponent = (bits >> 23) & 255;
+            int digits = bits & 8388607;
+            if (exponent == 255) {
+                column->setNull(index);
+                continue;
+            }
+            double size = to_double(exponent == 0 ? digits : digits | 8388608) * powers[(exponent == 0 ? 1 : exponent)
+                + 925];
+            doubles[index] = bits < 0 ? -size : size;
+        }
+        return column;
+    }
+
+    private function pair(int number): string {
+        return this->pairs[number];
+    }
+
+    // The date that's some days after 1 January 1970.
+    private function dateText(int days): string {
+        if (days == this->day) {
+            return this->date;
+        }
+        if (days > 4000000000 || days < -4000000000) {
+            throw new QueryException("a date is out of range");
+        }
+        // Counting years from March puts the leap day at the end of one.
+        int shifted = days + 719468;
+        int era = (shifted >= 0 ? shifted : shifted - 146096) / 146097;
+        int dayOfEra = shifted - era * 146097;
+        int yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365;
+        int dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100);
+        int month = (5 * dayOfYear + 2) / 153;
+        int day = dayOfYear - (153 * month + 2) / 5 + 1;
+        month = month < 10 ? month + 3 : month - 9;
+        int year = yearOfEra + era * 400 + (month <= 2 ? 1 : 0);
+        string years = year >= 0 && year <= 9999 ? this->pair(year / 100) + this->pair(year % 100) : to_string(year);
+        this->day = days;
+        this->date = years + "-" + this->pair(month) + "-" + this->pair(day);
+        return this->date;
+    }
+
+    // A time of day, with as much of a fraction as it needs.
+    private function timeText(int time, int unit): string {
+        int seconds = time / unit;
+        if (time < 0 || seconds > 86400) {
+            throw new QueryException("a time is out of range");
+        }
+        string text = this->pair(seconds / 3600) + ":" + this->pair(seconds / 60 % 60) + ":" + this->pair(seconds % 60);
+        int rest = time % unit;
+        if (rest == 0) {
+            return text;
+        }
+        // The leading 1 keeps the zeros after the point.
+        string fraction = to_string(unit + rest)[1:];
+        while (str_ends_with(fraction, "0")) {
+            fraction = fraction[:-1];
+        }
+        return text + "." + fraction;
+    }
+}
+
+private function unknown(int encoding): void {
+    throw new QueryException("it has an encoding that peeq can't read, number " + to_string(encoding));
+}
+
+private function spans(Node node, byte[] data, int at, int count, int encoding): Spans {
+    switch (encoding) {
+        case 0:
+            return node->storage == 6 ? Spans::plain(data, at,
+                count): Spans::fixed(data, at, node->storage == 3 ? 12 : node->length, count);
+        case 6:
+            return Spans::lengths(data, at, count);
+        case 7:
+            return Spans::prefixes(data, at, count);
+        default:
+            throw new QueryException("it has an encoding that peeq can't read, number " + to_string(encoding));
+    }
+}
+
+private function plain_64(byte[] data, int at, int count): int[] {
+    if (count * 8 > len(data) - at) {
+        throw new QueryException("a page is cut short");
+    }
+    int[] numbers = new int[count];
+    for (int index = 0; index < count; index++) {
+        numbers[index] = to_int(data[at]) | (to_int(data[at + 1]) << 8) | (to_int(data[at + 2]) << 16)
+            | (to_int(data[at + 3]) << 24) | (to_int(data[at + 4]) << 32) | (to_int(data[at + 5]) << 40)
+            | (to_int(data[at + 6]) << 48) | (to_int(data[at + 7]) << 56);
+        at += 8;
+    }
+    return numbers;
+}
+
+private function plain_32(byte[] data, int at, int count): int[] {
+    if (count * 4 > len(data) - at) {
+        throw new QueryException("a page is cut short");
+    }
+    int[] numbers = new int[count];
+    for (int index = 0; index < count; index++) {
+        int bits = to_int(data[at]) | (to_int(data[at + 1]) << 8) | (to_int(data[at
+            + 2]) << 16) | (to_int(data[at + 3]) << 24);
+        numbers[index] = (bits << 32) >> 32;
+        at += 4;
+    }
+    return numbers;
+}
+
+private function power_of_ten(int places): double {
+    double power = 1;
+    for (int place = 0; place < places; place++) {
+        power = power * 10.0;
+    }
+    return power;
+}
+
+// A signed number of any length, with its highest byte first.
+private function big_number(byte[] data, int from, int to): double {
+    if (to <= from) {
+        return 0;
+    }
+    bool negative = data[from] >= 128;
+    if (to - from <= 8) {
+        int value = negative ? -1 : 0;
+        for (int at = from; at < to; at++) {
+            value = (value << 8) | to_int(data[at]);
+        }
+        return to_double(value);
+    }
+    // A negative number is one less than all its bits turned over.
+    double value = 0;
+    for (int at = from; at < to; at++) {
+        int b = to_int(data[at]);
+        value = value * 256.0 + to_double(negative ? 255 - b : b);
+    }
+    return negative ? -(value + 1.0) : value;
+}
+
+private function hex(byte[] data, int from, int to): string {
+    byte[] digits = new byte[(to - from) * 2];
+    for (int at = from; at < to; at++) {
+        int b = to_int(data[at]);
+        int high = b >> 4;
+        int low = b & 15;
+        digits[(at - from) * 2] = to_byte(high < 10 ? high + 48 : high + 87);
+        digits[(at - from) * 2 + 1] = to_byte(low < 10 ? low + 48 : low + 87);
+    }
+    return bytes_to_string(digits);
+}
