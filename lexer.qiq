@@ -43,9 +43,10 @@ class Token {
 final class Lexer {
     private string[] characters;
     private int at = 0;
-    // Whether this is in the FROM clause, and how many brackets it's inside.
+    // Whether this is in a FROM clause, and the same for what's outside each
+    // of the brackets around it.
     private bool inFrom = false;
-    private int depth = 0;
+    private bool[] outside = [];
 
     function __construct(private string source) {
         this->characters = str_split(source);
@@ -67,9 +68,10 @@ final class Lexer {
             } else if (token->isWord("where") || token->isWord("group") || token->isWord("order")) {
                 this->inFrom = false;
             } else if (token->isSymbol("(")) {
-                this->depth++;
-            } else if (token->isSymbol(")")) {
-                this->depth--;
+                this->outside[] = this->inFrom;
+                this->inFrom = false;
+            } else if (token->isSymbol(")") && len(this->outside) > 0) {
+                this->inFrom = array_pop(this->outside);
             }
             if (token->kind == TokenKind::End) {
                 return tokens;
@@ -81,7 +83,7 @@ final class Lexer {
     // or UNNEST(...).
     private function expectsFile(Token before): bool {
         if (!this->inFrom
-            || !(before->isWord("from") || before->isWord("join") || (before->isSymbol(",") && this->depth == 0))
+            || !(before->isWord("from") || before->isWord("join") || before->isSymbol(","))
             || in_array(["", "'", "\"", "`", "("], this->peek())) {
             return false;
         }
@@ -116,7 +118,17 @@ final class Lexer {
     }
 
     private function path(int start): Token {
+        int open = 0;
         while (this->peek() != "" && !ctype_space(this->peek()) && this->peek() != ";" && this->peek() != ",") {
+            if (this->peek() == "(") {
+                open++;
+            } else if (this->peek() == ")") {
+                if (open == 0 && len(this->outside) > 0) {
+                    // It ends the query that this is in.
+                    break;
+                }
+                open--;
+            }
             this->at++;
         }
         return this->token(TokenKind::Path, start);

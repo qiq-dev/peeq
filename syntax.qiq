@@ -1,5 +1,7 @@
 // What the parser makes of a query.
 import Type from "./column";
+import Lookup, LookupKind from "./lookup";
+import Frame from "./over";
 
 enum Value {
     case Null;
@@ -27,6 +29,13 @@ enum Expr {
     case When(Expr[] conditions, Expr[] results, ?Expr otherwise);
     case Cast(Expr operand, Type type);
     case OneOf(Expr operand, Expr[] values);
+    // name(arguments) OVER (PARTITION BY ... ORDER BY ...)
+    case Window(string name, Expr[] arguments, Expr[] partition, Expr[] orders, Frame frame);
+    // A query inside this one. The operand is what's before IN.
+    case Subquery(LookupKind kind, ?Expr operand, Select select);
+    // One that has been run: the number of its results, and what to look up
+    // in them.
+    case Lookup(int number, Expr[] probes);
 
     // The same expression with each direct part replaced.
     function rebuild(function(Expr): Expr change): Expr {
@@ -38,6 +47,11 @@ enum Expr {
                 array_map(results, change), otherwise == null ? null : change(otherwise)),
             Expr::Cast(operand, type) => Expr::Cast(change(operand), type),
             Expr::OneOf(operand, values) => Expr::OneOf(change(operand), array_map(values, change)),
+            Expr::Window(name, arguments, partition, orders, frame) => Expr::Window(name, array_map(arguments, change),
+                array_map(partition, change), array_map(orders, change), frame),
+            Expr::Subquery(kind, operand, select) => Expr::Subquery(kind, operand == null ? null : change(operand),
+                select),
+            Expr::Lookup(number, probes) => Expr::Lookup(number, array_map(probes, change)),
             default => this,
         };
     }
@@ -58,10 +72,19 @@ class Order {
     function __construct(public Expr value, public bool descending, public bool nullsFirst) {}
 }
 
-// Something in FROM: a file, or an array in each row of an earlier one.
+// A query that WITH gives a name to, and maybe to its columns.
+class Common {
+    function __construct(public string name, public string[] columns, public Select select) {}
+}
+
+// Something in FROM: a file, a query, or an array in each row of an earlier
+// one.
 class From {
-    // The file, or "" for UNNEST.
+    // The file or the name of a query in WITH, or else "".
     public string path = "";
+    // Whether the path was in quotes, so that it's a file.
+    public bool quoted = false;
+    public ?Select query = null;
     // The column UNNEST takes apart.
     public string[] array = [];
     public string alias = "";
@@ -73,6 +96,7 @@ class From {
 }
 
 class Select {
+    public Common[] with = [];
     public bool distinct = false;
     public Item[] items = [];
     public From[] from = [];
@@ -83,4 +107,21 @@ class Select {
     // -1 for no limit.
     public int limit = -1;
     public int offset = 0;
+    // The results of the queries in its expressions.
+    public Lookup[] lookups = [];
+
+    function copy(): Select {
+        Select copy = new Select();
+        copy->distinct = this->distinct;
+        copy->items = this->items[:];
+        copy->from = this->from[:];
+        copy->where = this->where;
+        copy->groupBy = this->groupBy[:];
+        copy->having = this->having;
+        copy->orderBy = this->orderBy[:];
+        copy->limit = this->limit;
+        copy->offset = this->offset;
+        copy->lookups = this->lookups[:];
+        return copy;
+    }
 }

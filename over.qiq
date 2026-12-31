@@ -1,0 +1,446 @@
+// Window functions: ones that give each row a value that depends on the rows
+// around it.
+import QueryException from "./errors";
+import Column, Type, Batch from "./column";
+import Grouper from "./groups";
+import Node from "./nodes";
+import Sorter, all_rows from "./sort";
+import add_exact, min, max from "std/math";
+
+// Where a frame, the rows that a function looks at, starts or ends.
+enum Bound {
+    case Unbounded;
+    // This row, or with RANGE, also those that are equal to it.
+    case Current;
+    // Some rows after this one, or before it if it's below 0.
+    case Rows(int offset);
+}
+
+// The part of OVER (...) that isn't an expression.
+class Frame {
+    public bool[] descending = [];
+    public bool[] nullsFirst = [];
+    // ROWS, rather than RANGE.
+    public bool rows = false;
+    public Bound start;
+    public Bound end;
+
+    function __construct() {
+        this->start = Bound::Unbounded;
+        this->end = Bound::Current;
+    }
+}
+
+function is_window_function(string name): bool {
+    return in_array(["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead",
+        "first_value", "last_value", "nth_value", "count", "sum", "avg", "min", "max"], name);
+}
+
+// A window function to work out. The numbers are of the columns with its
+// arguments, and what's in PARTITION BY and ORDER BY.
+class WindowCall {
+    function __construct(public string name, public int[] arguments, public int[] partition, public int[] orders,
+        public Frame frame, public Type type) {}
+}
+
+// What's done with the rows once they're all found, for a query with window
+// functions.
+class WindowStage {
+    // Each one's column goes after those of the rows.
+    public WindowCall[] calls = [];
+    // These are worked out from the rows with those columns.
+    public Node[] outputs = [];
+    public Node[] orders = [];
+    public bool distinct = false;
+    public bool[] descending = [];
+    public bool[] nullsFirst = [];
+    public int limit = -1;
+    public int offset = 0;
+
+    function apply(Batch rows): Batch {
+        Batch wide = new Batch(rows->columns[:], rows->size);
+        foreach (this->calls as call) {
+            wide->columns[] = window_column(call, rows);
+        }
+        Batch results = Batch::empty(array_map(this->outputs, fn(Node node) => node->type));
+        results->append(new Batch(array_map(this->outputs, fn(Node node) => node->eval(wide)), wide->size));
+        Column[] by = [];
+        foreach (this->orders as order) {
+            by[] = order->eval(wide);
+        }
+        int[] wanted = [];
+        if (this->distinct) {
+            Grouper seen = new Grouper(array_map(results->columns, fn(Column column) => column->type));
+            foreach (seen->numbers(results->columns, results->size) as row => number) {
+                if (number == len(wanted)) {
+                    wanted[] = row;
+                }
+            }
+        } else {
+            wanted = all_rows(results->size);
+        }
+        if (len(by) > 0) {
+            wanted = new Sorter(by, this->descending, this->nullsFirst)->sort(wanted);
+        }
+        int from = min(this->offset, len(wanted));
+        int to = this->limit < 0 || this->limit > len(wanted) - from ? len(wanted) : from + this->limit;
+        return results->pick(wanted[from:to]);
+    }
+}
+
+private function window_column(WindowCall call, Batch rows): Column {
+    int size = rows->size;
+    Column result = Column::sized(call->type, size);
+    if (size == 0) {
+        return result;
+    }
+    Column[] partition = array_map(call->partition, fn(int slot) => rows->columns[slot]);
+    Grouper grouper = new Grouper(array_map(partition, fn(Column column) => column->type));
+    int[] numbers = grouper->numbers(partition, size);
+    // Each partition's rows, one partition after another.
+    int[] starts = new int[grouper->size + 1];
+    foreach (numbers as number) {
+        starts[number + 1]++;
+    }
+    for (int number = 0; number < grouper->size; number++) {
+        starts[number + 1] += starts[number];
+    }
+    int[] next = starts[:];
+    int[] placed = new int[size];
+    foreach (numbers as row => number) {
+        placed[next[number]] = row;
+        next[number]++;
+    }
+
+    Sorter sorter = new Sorter(array_map(call->orders, fn(int slot) => rows->columns[slot]), call->frame->descending,
+        call->frame->nullsFirst);
+    Column[] arguments = array_map(call->arguments, fn(int slot) => rows->columns[slot]);
+    for (int number = 0; number < grouper->size; number++) {
+        int[] members = placed[starts[number]:starts[number + 1]];
+        if (len(call->orders) > 0) {
+            members = sorter->sort(members);
+        }
+        new Partition(call, members, sorter, arguments, result)->work();
+    }
+    return result;
+}
+
+// Works out a window function for one partition's rows, which are in order.
+private final class Partition {
+    private int size;
+    // The first of the rows that are equal to each one, as far as ORDER BY
+    // goes, and the one after the last.
+    private int[] firsts;
+    private int[] lasts;
+
+    function __construct(private WindowCall call, private int[] rows, Sorter sorter, private Column[] arguments,
+        private Column result) {
+        int size = len(rows);
+        this->size = size;
+        this->firsts = new int[size];
+        this->lasts = new int[size];
+        int first = 0;
+        for (int at = 1; at <= size; at++) {
+            if (at == size || sorter->compare(rows[at - 1], rows[at]) != 0) {
+                for (int equal = first; equal < at; equal++) {
+                    this->firsts[equal] = first;
+                    this->lasts[equal] = at;
+                }
+                first = at;
+            }
+        }
+    }
+
+    function work(): void {
+        int size = this->size;
+        int[] rows = this->rows;
+        int[] ints = this->result->ints;
+        double[] doubles = this->result->doubles;
+        switch (this->call->name) {
+            case "row_number":
+                for (int at = 0; at < size; at++) {
+                    ints[rows[at]] = at + 1;
+                }
+            case "rank":
+                for (int at = 0; at < size; at++) {
+                    ints[rows[at]] = this->firsts[at] + 1;
+                }
+            case "dense_rank":
+                int rank = 0;
+                for (int at = 0; at < size; at++) {
+                    rank += this->firsts[at] == at ? 1 : 0;
+                    ints[rows[at]] = rank;
+                }
+            case "percent_rank":
+                for (int at = 0; at < size; at++) {
+                    doubles[rows[at]] = size == 1 ? 0.0 : to_double(this->firsts[at]) / to_double(size - 1);
+                }
+            case "cume_dist":
+                for (int at = 0; at < size; at++) {
+                    doubles[rows[at]] = to_double(this->lasts[at]) / to_double(size);
+                }
+            case "ntile":
+                this->tiles();
+            case "lag", "lead":
+                this->shift(this->call->name == "lag" ? -1 : 1);
+            default:
+                this->frames();
+        }
+    }
+
+    // Parts that are as even as can be, with the larger ones first.
+    private function tiles(): void {
+        Column counts = this->arguments[0];
+        for (int at = 0; at < this->size; at++) {
+            int row = this->rows[at];
+            if (counts->isNull(row)) {
+                this->result->setNull(row);
+                continue;
+            }
+            int count = counts->ints[row];
+            if (count < 1) {
+                throw new QueryException("NTILE needs a number from 1 up, not " + to_string(count));
+            }
+            int each = this->size / count;
+            int larger = this->size % count;
+            int inLarger = larger * (each + 1);
+            this->result->ints[row] = 1 + (at < inLarger ? at / (each + 1) : larger + (at - inLarger) / each);
+        }
+    }
+
+    private function shift(int direction): void {
+        Column values = this->arguments[0];
+        for (int at = 0; at < this->size; at++) {
+            int row = this->rows[at];
+            int distance = 1;
+            if (len(this->arguments) > 1) {
+                if (this->arguments[1]->isNull(row)) {
+                    this->result->setNull(row);
+                    continue;
+                }
+                distance = this->arguments[1]->ints[row];
+            }
+            // Compared this way around, a huge distance can't overflow.
+            bool there = direction < 0 ? distance <= at && distance > at - this->size
+                : distance < this->size - at && distance >= -at;
+            if (there) {
+                this->put(row, values, this->rows[at + direction * distance]);
+            } else if (len(this->arguments) > 2) {
+                this->put(row, this->arguments[2], row);
+            } else {
+                this->result->setNull(row);
+            }
+        }
+    }
+
+    private function put(int row, Column from, int at): void {
+        if (from->isNull(at)) {
+            this->result->setNull(row);
+        } else if (from->type == Type::Double) {
+            this->result->doubles[row] = from->doubles[at];
+        } else if (from->type->isText()) {
+            this->result->texts[row] = from->texts[at];
+        } else {
+            this->result->ints[row] = from->ints[at];
+        }
+    }
+
+    private function boundary(Bound bound, int at, bool isEnd): int {
+        if (bound instanceof Bound::Rows(offset)) {
+            // Far enough is as good as further.
+            int near = max(-this->size - 1, min(this->size + 1, offset));
+            return max(0, min(this->size, at + near + (isEnd ? 1 : 0)));
+        }
+        if (bound == Bound::Unbounded) {
+            return isEnd ? this->size : 0;
+        }
+        if (this->call->frame->rows) {
+            return isEnd ? at + 1 : at;
+        }
+        return isEnd ? this->lasts[at] : this->firsts[at];
+    }
+
+    private function frames(): void {
+        string name = this->call->name;
+        Frame frame = this->call->frame;
+        Slide slide = new Slide(name, len(this->arguments) == 0 ? null : this->arguments[0], this->rows);
+        for (int at = 0; at < this->size; at++) {
+            int row = this->rows[at];
+            int from = this->boundary(frame->start, at, false);
+            int to = max(from, this->boundary(frame->end, at, true));
+            switch (name) {
+                case "first_value", "last_value", "nth_value":
+                    int wanted = name == "last_value" ? to - 1 : from;
+                    if (name == "nth_value") {
+                        Column numbers = this->arguments[1];
+                        if (!numbers->isNull(row) && numbers->ints[row] < 1) {
+                            throw new QueryException("NTH_VALUE needs a number from 1 up, not "
+                                + to_string(numbers->ints[row]));
+                        }
+                        wanted = numbers->isNull(row)
+                            || numbers->ints[row] > to - from ? to : from + numbers->ints[row] - 1;
+                    }
+                    if (from == to || wanted >= to) {
+                        this->result->setNull(row);
+                    } else {
+                        this->put(row, this->arguments[0], this->rows[wanted]);
+                    }
+                default:
+                    slide->move(from, to);
+                    slide->store(this->result, row);
+            }
+        }
+    }
+}
+
+// An aggregate over a frame that only moves forward. What's in it is in two
+// parts, so that nothing ever has to be taken away from a total: from each
+// of the older rows, the total up to `middle`, and the total from there on.
+private final class Slide {
+    private int from = 0;
+    private int middle = 0;
+    private int to = 0;
+    // For the rows from `middle` on: how many have a value, their sum, and
+    // which has the least or greatest value.
+    private int count = 0;
+    private int ints = 0;
+    private double doubles = 0;
+    private int best = -1;
+    private int[] counts = [];
+    private int[] intTotals = [];
+    private double[] doubleTotals = [];
+    private int[] bests = [];
+    private bool sums;
+    private bool picks;
+
+    function __construct(private string name, private ?Column values, private int[] rows) {
+        this->sums = name == "sum" || name == "avg";
+        this->picks = name == "min" || name == "max";
+    }
+
+    function move(int from, int to): void {
+        ?Column given = this->values;
+        this->from = from;
+        if (given == null) {
+            this->to = to;
+            return;
+        }
+        Column values = given;
+        while (this->to < to) {
+            int row = this->rows[this->to];
+            this->to++;
+            if (!values->isNull(row)) {
+                this->count++;
+                if (this->sums) {
+                    if (values->type == Type::Double) {
+                        this->doubles += values->doubles[row];
+                    } else {
+                        this->ints = add_ints(this->ints, values->ints[row]);
+                    }
+                } else if (this->picks) {
+                    this->best = this->better(this->best, row, values);
+                }
+            }
+        }
+        if (from <= this->middle) {
+            return;
+        }
+        // The older part has run out: all of it becomes older.
+        if (len(this->counts) == 0) {
+            int size = len(this->rows) + 1;
+            this->counts = new int[size];
+            this->intTotals = new int[size];
+            this->doubleTotals = new double[size];
+            this->bests = new int[size];
+        }
+        this->middle = this->to;
+        this->counts[this->to] = 0;
+        this->intTotals[this->to] = 0;
+        this->doubleTotals[this->to] = 0;
+        this->bests[this->to] = -1;
+        for (int at = this->to - 1; at >= from; at--) {
+            int row = this->rows[at];
+            bool there = !values->isNull(row);
+            this->counts[at] = this->counts[at + 1] + (there ? 1 : 0);
+            this->intTotals[at] = this->intTotals[at + 1];
+            this->doubleTotals[at] = this->doubleTotals[at + 1];
+            this->bests[at] = this->bests[at + 1];
+            if (there && this->sums) {
+                if (values->type == Type::Double) {
+                    this->doubleTotals[at] += values->doubles[row];
+                } else {
+                    this->intTotals[at] = add_ints(this->intTotals[at], values->ints[row]);
+                }
+            } else if (there && this->picks) {
+                this->bests[at] = this->better(this->bests[at], row, values);
+            }
+        }
+        this->count = 0;
+        this->ints = 0;
+        this->doubles = 0;
+        this->best = -1;
+    }
+
+    private function better(int a, int b, Column values): int {
+        if (a < 0 || b < 0) {
+            return a < 0 ? b : a;
+        }
+        int order = 0;
+        if (values->type == Type::Double) {
+            order = values->doubles[a] < values->doubles[b] ? -1 : values->doubles[a] > values->doubles[b] ? 1 : 0;
+        } else if (values->type->isText()) {
+            order = strcmp(values->texts[a], values->texts[b]);
+        } else {
+            order = values->ints[a] < values->ints[b] ? -1 : values->ints[a] > values->ints[b] ? 1 : 0;
+        }
+        return (this->name == "min" ? order <= 0 : order >= 0) ? a : b;
+    }
+
+    function store(Column result, int row): void {
+        ?Column given = this->values;
+        if (given == null) {
+            result->ints[row] = this->to - this->from;
+            return;
+        }
+        Column values = given;
+        bool older = this->from < this->middle;
+        int count = this->count + (older ? this->counts[this->from] : 0);
+        if (this->name == "count") {
+            result->ints[row] = count;
+            return;
+        }
+        if (count == 0) {
+            result->setNull(row);
+            return;
+        }
+        if (this->picks) {
+            int best = older ? this->better(this->bests[this->from], this->best, values) : this->best;
+            if (values->type == Type::Double) {
+                result->doubles[row] = values->doubles[best];
+            } else if (values->type->isText()) {
+                result->texts[row] = values->texts[best];
+            } else {
+                result->ints[row] = values->ints[best];
+            }
+            return;
+        }
+        double sum = this->doubles + (older ? this->doubleTotals[this->from] : 0.0);
+        int whole = values->type == Type::Double ? 0
+            : add_ints(this->ints, older ? this->intTotals[this->from] : 0);
+        if (this->name == "avg") {
+            result->doubles[row] = (values->type == Type::Double ? sum : to_double(whole)) / to_double(count);
+        } else if (values->type == Type::Double) {
+            result->doubles[row] = sum;
+        } else {
+            result->ints[row] = whole;
+        }
+    }
+}
+
+private function add_ints(int a, int b): int {
+    try {
+        return add_exact(a, b);
+    } catch (ArithmeticException e) {
+        throw new QueryException("a sum is too large for an int; use SUM(CAST(... AS double))");
+    }
+}

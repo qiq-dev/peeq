@@ -6,7 +6,9 @@ import Source, close_sources from "./source";
 import Reader, BatchReader, Piece, MisfitException, NewKeyException from "./reader";
 import Plan, AggregateCall, make_plan, UnknownColumnException from "./planner";
 import Groups from "./groups";
-import Node from "./nodes";
+import Node, ConstantNode from "./nodes";
+import Sorter, all_rows from "./sort";
+import WindowStage from "./over";
 import Joined from "./join";
 import spread, keep from "./filter";
 import Writer, Format from "./output";
@@ -64,7 +66,7 @@ function write_answer(Select select, Source[] sources, int jobs, Format format, 
         Plan plan = plan_for(select, sources);
         Writer writer = new Writer(format, plan->names);
         writer->asText = array_map(plan->names, fn(string name) => map_key_exists(mixed, name));
-        if (plan->grouped || len(plan->orders) > 0 || plan->limit >= 0 || plan->offset > 0) {
+        if (plan->windows != null || plan->grouped || len(plan->orders) > 0 || plan->limit >= 0 || plan->offset > 0) {
             ?(Part[]) parts = read_parts(plan, sources, jobs, null);
             if (parts == null) {
                 continue;
@@ -153,7 +155,7 @@ private function copy_rest(File from, File to): int {
 }
 
 private function stored_types(Plan plan): Type[] {
-    return array_map(plan->outputs, fn(Node node) => node->type);
+    return array_map(plan->windows?->outputs ?? plan->outputs, fn(Node node) => node->type);
 }
 
 private function all_stored(Part[] parts): StoredGroup[] {
@@ -444,7 +446,12 @@ private final class Pipeline {
     function __construct(private Plan plan, private Joined[] joined, private Part part, private ?Writer writer,
         private ?File file) {
         this->enough = enough(plan);
+        // WHERE false finds nothing.
+        ?Node where = plan->where;
         this->done = this->enough == 0;
+        if (where instanceof ConstantNode known && known->value->ints[0] == 0) {
+            this->done = true;
+        }
         part->groups = plan->grouped ? plan->groups() : null;
         if (writer != null && file != null && writer->format == Format::Parquet) {
             this->parquet = new ParquetWriter(file, stored_types(plan), writer->asText);
@@ -555,7 +562,9 @@ private function finish(Plan plan, Part[] parts): Batch {
         rows = slice(rows, from, to);
     }
     // Without what they were ordered by.
-    return new Batch(rows->columns[:len(plan->outputs)], rows->size);
+    rows = new Batch(rows->columns[:len(plan->outputs)], rows->size);
+    ?WindowStage windows = plan->windows;
+    return windows == null ? rows : windows->apply(rows);
 }
 
 private function array_merge_nodes(Node[] first, Node[] second): Node[] {
@@ -566,48 +575,10 @@ private function array_merge_nodes(Node[] first, Node[] second): Node[] {
     return all;
 }
 
-// The numbers of the rows, in the order that ORDER BY asks for. Rows that
-// are equal stay in the order they're in.
+// The numbers of the rows, in the order that ORDER BY asks for.
 private function sorted(Plan plan, Batch rows): int[] {
-    int[] order = [];
-    for (int row = 0; row < rows->size; row++) {
-        order[] = row;
-    }
-    Column[] by = rows->columns[len(plan->outputs):];
-    bool[] descending = plan->descending;
-    bool[] nullsFirst = plan->nullsFirst;
-    int count = len(by);
-    return usort(order, function(int a, int b): int {
-        for (int index = 0; index < count; index++) {
-            int result = compare(by[index], a, b, descending[index], nullsFirst[index]);
-            if (result != 0) {
-                return result;
-            }
-        }
-        return a - b;
-    });
-}
-
-private function compare(Column column, int a, int b, bool descending, bool nullsFirst): int {
-    if (len(column->nulls) > 0 && (column->nulls[a] || column->nulls[b])) {
-        if (column->nulls[a] == column->nulls[b]) {
-            return 0;
-        }
-        return column->nulls[a] == nullsFirst ? -1 : 1;
-    }
-    int result = 0;
-    if (column->type == Type::Double) {
-        double x = column->doubles[a];
-        double y = column->doubles[b];
-        result = x < y ? -1 : x > y ? 1 : 0;
-    } else if (column->type->isText()) {
-        result = strcmp(column->texts[a], column->texts[b]);
-    } else {
-        int x = column->ints[a];
-        int y = column->ints[b];
-        result = x < y ? -1 : x > y ? 1 : 0;
-    }
-    return descending ? -result : result;
+    return new Sorter(rows->columns[len(plan->outputs):], plan->descending,
+        plan->nullsFirst)->sort(all_rows(rows->size));
 }
 
 // How many processor cores this process may use.

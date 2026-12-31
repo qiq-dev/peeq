@@ -67,7 +67,8 @@ Written Parquet files are compressed with Snappy, and have the statistics that l
 ## SQL
 
 ```text
-SELECT [DISTINCT] ... FROM file [alias]
+[WITH name AS (query), ...]
+SELECT [DISTINCT] ... FROM file | (query) [alias]
 [[LEFT] JOIN file [alias] ON ... | USING (...)] [, UNNEST(column) [alias]]
 [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ... [DESC] [NULLS FIRST]] [LIMIT n] [OFFSET n]
 ```
@@ -110,9 +111,51 @@ from library.json:books b, unnest(b.chapters) c
 
 If the elements are objects, their keys are its columns. Otherwise the alias is the element itself: `from posts.json p, unnest(p.tags) tag where tag = 'sql'`. A row whose array is empty or missing is left out, unless you write `LEFT JOIN UNNEST(...)`. An array inside an element can be unnested in turn.
 
+### Queries inside queries
+
+A query in brackets can go in `FROM`, or `WITH` can give it a name:
+
+```sql
+with spending as (select user_id, sum(total) as spent from orders.json group by user_id)
+select u.name, s.spent
+from users.csv u join spending s on s.user_id = u.id
+where s.spent > (select avg(spent) from spending)
+```
+
+It can also be a value, as above, or come after `IN` or `EXISTS`:
+
+```sql
+select name from users.csv u
+where not exists (select 1 from orders.json o where o.user_id = u.id)
+```
+
+As here, an inner query's `WHERE` can refer to the outer query, but only with `=`. It's still run once, not once for each row.
+
+The rows of a query in `FROM` or `WITH` are kept in memory, so select only the columns you need from a large file. A name from `WITH` comes before a file of the same name: quote the name to mean the file. `WITH RECURSIVE` isn't supported.
+
+### Window functions
+
+```sql
+select * from (
+    select name, country, age, row_number() over (partition by country order by age desc) as place
+    from users.csv
+)
+where place <= 3
+```
+
+| | |
+| --- | --- |
+| Places | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE(n)` |
+| Other rows | `LAG(x, n, default)`, `LEAD(x, n, default)`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE(x, n)` |
+| Aggregates | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, but not with `DISTINCT` |
+
+`OVER` can say which rows to use: `sum(x) over (order by day rows between 6 preceding and current row)`. With `RANGE`, the ends can only be `UNBOUNDED` or `CURRENT ROW`. `GROUPS` and `WINDOW` aren't supported.
+
+The rows are kept in memory, and only one process works on them.
+
 ### Not yet
 
-It doesn't do subqueries or window functions, and it can't change a file with `INSERT`, `UPDATE`, or `DELETE`.
+It doesn't do `UNION`, and it can't change a file with `INSERT`, `UPDATE`, or `DELETE`.
 
 ## Options
 
@@ -170,7 +213,7 @@ int written = new Query("select * from 'users.csv' where country = ? and age > ?
 
 Anything that goes wrong throws `QueryException`, from `"github.com/qiq-dev/peeq/errors"`, with a message that says what and, for bad data, on which line.
 
-The rows of `query` are kept in memory. `writeTo` can write any number of them, unless the query has `ORDER BY`, `GROUP BY`, or `LIMIT`.
+The rows of `query` are kept in memory. `writeTo` can write any number of them, unless the query has `ORDER BY`, `GROUP BY`, `LIMIT`, or a window function.
 
 ## Speed
 
@@ -189,7 +232,16 @@ The CSV file has 5 million rows (293 MB) and the JSON Lines file 2 million (255 
 
 DuckDB does far more, and is much quicker when there are many groups. Joining 5 million rows to 200,000 users and their 50 teams took peeq 0.52 s and DuckDB 0.34 s. peeq is 3 MB to its 57 MB, and starts faster.
 
-On a Parquet file with the same 5 million rows (51 MB, written by pyarrow with Snappy):
+Window functions are where DuckDB is furthest ahead. On another CSV file with 5 million rows (213 MB), with times the best of three:
+
+| Query | peeq | DuckDB |
+| --- | ---: | ---: |
+| Count the rows above the average (a query as a value) | 0.30 s | 0.39 s |
+| Count the rows whose user is `IN` another file's | 0.18 s | 0.24 s |
+| Average of each row and the 6 before it | 1.31 s | 0.43 s |
+| The top 3 rows of each of 8 groups | 5.90 s | 0.69 s |
+
+On a Parquet file with the first CSV file's 5 million rows (51 MB, written by pyarrow with Snappy):
 
 | Query | peeq | DuckDB |
 | --- | ---: | ---: |

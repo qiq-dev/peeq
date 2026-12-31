@@ -3,7 +3,7 @@
 // and what's done for each group.
 import QueryException from "./errors";
 import Column, Type, Batch, common_type from "./column";
-import Select, Item, Order, Expr, Value from "./syntax";
+import Select, From, Item, Order, Expr, Value from "./syntax";
 import Source, split_path from "./source";
 import Shape from "./json";
 import Field from "./reader";
@@ -11,6 +11,8 @@ import Aggregate, Accumulator, Groups from "./groups";
 import Node, SlotNode, ConstantNode, ArithmeticNode, CompareNode, LogicNode, NotNode, IsNullNode, OneOfNode, LikeNode,
     WhenNode, CoalesceNode, CastNode, FunctionNode from "./nodes";
 import Filter from "./filter";
+import Lookup, LookupKind, LookupNode from "./lookup";
+import WindowCall, WindowStage from "./over";
 import basename from "std/file";
 
 // Thrown for a name that no column has.
@@ -141,6 +143,9 @@ class Plan {
     public bool[] nullsFirst = [];
     public int limit = -1;
     public int offset = 0;
+    // For window functions: what's done with the rows after all that. The
+    // order, DISTINCT, and the limit are then in here.
+    public ?WindowStage windows = null;
 
     function __construct(public Table first) {}
 
@@ -171,7 +176,7 @@ private class Condition {
     function __construct(public Expr value, public int tables, public string clause) {}
 }
 
-private final class Planner {
+final class Planner {
     private Plan plan;
     // What the slots of the expressions being compiled hold.
     private Type[] types = [];
@@ -182,9 +187,42 @@ private final class Planner {
     // of each LEFT JOIN.
     private Condition[] conditions = [];
     private Condition[][] onConditions = [];
+    // For window functions: what they and the rest are worked out from.
+    private Expr[] bases = [];
+    private Node[] baseNodes = [];
+    private Expr[] windowed = [];
 
     function __construct(private Select select, private Source[] sources) {
         this->plan = new Plan(new Table(sources[0]));
+    }
+
+    // Whether a name means one of the tables' columns.
+    function knows(string[] name): bool {
+        if (len(this->plan->tables) == 0) {
+            // What the tables are joined on doesn't matter here, and may
+            // have names that aren't known.
+            Select tables = this->select->copy();
+            tables->from = array_map(tables->from, function(From from): From {
+                From bare = new From();
+                bare->path = from->path;
+                bare->query = from->query;
+                bare->array = from->array;
+                bare->alias = from->alias;
+                bare->using = from->using;
+                return bare;
+            });
+            this->select = tables;
+            this->addTables();
+        }
+        try {
+            this->resolve(name);
+            return true;
+        } catch (UnknownColumnException e) {
+            return false;
+        } catch (QueryException e) {
+            // There's more than one.
+            return true;
+        }
     }
 
     function plan(): Plan {
@@ -222,6 +260,7 @@ private final class Planner {
         ?Expr having = select->having;
         if (having != null) {
             having = this->bind(having);
+            refuse_windows(having, "HAVING");
         }
         Order[] orders = [];
         foreach (select->orderBy as order) {
@@ -234,7 +273,15 @@ private final class Planner {
         plan->grouped = len(this->keys) > 0 || having != null
             || array_any(items, fn(Item item) => has_aggregate(item->value))
             || array_any(orders, fn(Order order) => has_aggregate(order->value));
-        if (select->distinct) {
+        bool windows = array_any(items, fn(Item item) => has_window(item->value))
+            || array_any(orders, fn(Order order) => has_window(order->value));
+        if (select->distinct && windows) {
+            foreach (orders as order) {
+                if (!array_any(items, fn(Item item) => item->value == order->value)) {
+                    throw new QueryException("ORDER BY can only have things that SELECT DISTINCT selects");
+                }
+            }
+        } else if (select->distinct) {
             if (plan->grouped) {
                 throw new QueryException("SELECT DISTINCT with GROUP BY or aggregates isn't supported yet");
             }
@@ -245,14 +292,24 @@ private final class Planner {
         if (plan->grouped) {
             this->group(items, having, orders);
         } else {
-            plan->outputs = array_map(items, fn(Item item) => this->compile(item->value));
-            plan->orders = array_map(orders, fn(Order order) => this->compile(order->value));
+            this->produce(array_map(items, fn(Item item) => item->value),
+                array_map(orders, fn(Order order) => order->value));
         }
         plan->names = unique_names(array_map(items, fn(Item item) => item->name));
         plan->descending = array_map(orders, fn(Order order) => order->descending);
         plan->nullsFirst = array_map(orders, fn(Order order) => order->nullsFirst);
         plan->limit = select->limit;
         plan->offset = select->offset;
+        ?WindowStage stage = plan->windows;
+        if (stage != null) {
+            stage->distinct = select->distinct;
+            stage->descending = plan->descending;
+            stage->nullsFirst = plan->nullsFirst;
+            stage->limit = plan->limit;
+            stage->offset = plan->offset;
+            plan->limit = -1;
+            plan->offset = 0;
+        }
         return plan;
     }
 
@@ -267,9 +324,147 @@ private final class Planner {
         foreach (plan->aggregates as call) {
             this->types[] = Accumulator::resultType(call->kind, call->type);
         }
-        plan->outputs = array_map(outputs, fn(Expr output) => this->compile(output));
         plan->having = condition == null ? null : this->condition(condition, "HAVING");
-        plan->orders = array_map(order, fn(Expr value) => this->compile(value));
+        this->produce(outputs, order);
+    }
+
+    // Compiles what the query selects, and what it's ordered by.
+    private function produce(Expr[] outputs, Expr[] orders): void {
+        Plan plan = this->plan;
+        if (!array_any(outputs, fn(Expr value) => has_window(value)) && !array_any(orders,
+            fn(Expr value) => has_window(value))) {
+            plan->outputs = array_map(outputs, fn(Expr value) => this->compile(value));
+            plan->orders = array_map(orders, fn(Expr value) => this->compile(value));
+            return;
+        }
+        WindowStage stage = new WindowStage();
+        outputs = array_map(outputs, fn(Expr value) => this->afterWindows(value));
+        orders = array_map(orders, fn(Expr value) => this->afterWindows(value));
+        foreach (this->windowed as window) {
+            stage->calls[] = this->windowCall(window);
+        }
+        plan->outputs = this->baseNodes;
+        // From here on, slots are those and then the windows' results.
+        this->types = array_map(this->baseNodes, fn(Node node) => node->type);
+        foreach (stage->calls as call) {
+            this->types[] = call->type;
+        }
+        stage->outputs = array_map(outputs, fn(Expr value) => this->compile(this->placeWindows(value)));
+        stage->orders = array_map(orders, fn(Expr value) => this->compile(this->placeWindows(value)));
+        plan->windows = stage;
+    }
+
+    // An expression over the rows, as one over what's worked out before the
+    // windows. Until it's known how much that is, the windows themselves are
+    // slots -1, -2, and so on.
+    private function afterWindows(Expr value): Expr {
+        if (value instanceof Expr::Window(_, _, _, _, _)) {
+            foreach (this->windowed as index => known) {
+                if (known == value) {
+                    return Expr::Slot(-1 - index);
+                }
+            }
+            this->windowed[] = value;
+            return Expr::Slot(-len(this->windowed));
+        }
+        if (value instanceof Expr::Literal(_)) {
+            return value;
+        }
+        return has_window(value) ? value->rebuild(fn(Expr part) => this->afterWindows(part)) : Expr::Slot(this->base(value));
+    }
+
+    private function placeWindows(Expr value): Expr {
+        if (value instanceof Expr::Slot(index)) {
+            return index < 0 ? Expr::Slot(len(this->baseNodes) - 1 - index) : value;
+        }
+        return value->rebuild(fn(Expr part) => this->placeWindows(part));
+    }
+
+    // The number of something that's worked out before the windows.
+    private function base(Expr value): int {
+        foreach (this->bases as index => known) {
+            if (known == value) {
+                return index;
+            }
+        }
+        return this->addBase(value, this->compile(value));
+    }
+
+    private function addBase(Expr value, Node node): int {
+        this->bases[] = value;
+        this->baseNodes[] = node;
+        return len(this->bases) - 1;
+    }
+
+    // As base, for something that's needed as another type.
+    private function baseAs(Expr value, Node node): int {
+        int slot = this->base(value);
+        // * is never worked out, so it stands for things that aren't found
+        // again.
+        return this->baseNodes[slot]->type == node->type ? slot : this->addBase(Expr::Star, node);
+    }
+
+    private function windowCall(Expr window): WindowCall {
+        if (window instanceof Expr::Window(name, arguments, partition, orders, frame)) {
+            string title = strtoupper(name);
+            int[] slots = [];
+            Type type = Type::Int;
+            if (len(arguments) == 1 && arguments[0] instanceof Expr::Star) {
+                if (name != "count") {
+                    throw new QueryException(title + "(*) doesn't make sense: name a column");
+                }
+            } else {
+                foreach (arguments as argument) {
+                    if (has_window(argument)) {
+                        throw new QueryException("a window function can't be inside another; use a query inside FROM");
+                    }
+                }
+                Node[] nodes = array_map(arguments, fn(Expr argument) => this->compile(argument));
+                switch (name) {
+                    case "row_number", "rank", "dense_rank":
+                        count_arguments(title, nodes, 0, 0);
+                    case "percent_rank", "cume_dist":
+                        count_arguments(title, nodes, 0, 0);
+                        type = Type::Double;
+                    case "ntile":
+                        count_arguments(title, nodes, 1, 1);
+                        nodes[0] = whole(nodes[0], title);
+                    case "lag", "lead":
+                        count_arguments(title, nodes, 1, 3);
+                        type = nodes[0]->type;
+                        if (len(nodes) > 1) {
+                            nodes[1] = whole(nodes[1], title);
+                        }
+                        if (len(nodes) > 2) {
+                            type = same_type([nodes[0], nodes[2]], title);
+                            nodes[0] = convert(nodes[0], type);
+                            nodes[2] = convert(nodes[2], type);
+                        }
+                    case "nth_value":
+                        count_arguments(title, nodes, 2, 2);
+                        type = nodes[0]->type;
+                        nodes[1] = whole(nodes[1], title);
+                    case "sum", "avg":
+                        count_arguments(title, nodes, 1, 1);
+                        nodes[0] = number(nodes[0], title);
+                        type = name == "avg" ? Type::Double : nodes[0]->type;
+                    default:
+                        count_arguments(title, nodes, 1, 1);
+                        type = name == "count" ? Type::Int : nodes[0]->type;
+                }
+                foreach (nodes as index => node) {
+                    slots[] = this->baseAs(arguments[index], node);
+                }
+            }
+            foreach ([partition, orders] as list) {
+                foreach (list as value) {
+                    refuse_windows(value, "OVER");
+                }
+            }
+            return new WindowCall(name, slots, array_map(partition, fn(Expr value) => this->base(value)),
+                array_map(orders, fn(Expr value) => this->base(value)), frame, type);
+        }
+        throw new LogicException("not a window function");
     }
 
     // An expression over a file's columns, as one over a group's keys and
@@ -334,6 +529,7 @@ private final class Planner {
     }
 
     private function refuseAggregates(Expr value, string clause, string advice): void {
+        refuse_windows(value, clause);
         if (has_aggregate(value)) {
             throw new QueryException("an aggregate such as COUNT can't be inside " + clause + advice);
         }
@@ -372,7 +568,7 @@ private final class Planner {
             } else {
                 table = new Table(this->sources[files]);
                 table->source = files;
-                table->alias = table_name(from->path);
+                table->alias = from->path == "" ? "" : table_name(from->path);
                 files++;
             }
             if (from->alias != "") {
@@ -731,6 +927,7 @@ private final class Planner {
             Expr::When(conditions, results, otherwise) => this->when(conditions, results, otherwise),
             Expr::Cast(operand, type) => convert(this->compile(operand), type),
             Expr::OneOf(operand, values) => this->oneOf(operand, values),
+            Expr::Lookup(number, probes) => this->lookup(this->select->lookups[number], probes),
             default => misplaced_star(),
         };
         return node;
@@ -786,6 +983,28 @@ private final class Planner {
         return new WhenNode(type,
             array_map(conditions, fn(Expr condition) => boolean(this->compile(condition), "WHEN")),
             array_map(values, fn(Node value) => convert(value, type)));
+    }
+
+    // The results of a query inside this one.
+    private function lookup(Lookup lookup, Expr[] probes): Node {
+        // The columns are its value, unless it's for EXISTS, and then what's
+        // equal to something here. IN has its value here too, at the end.
+        Column[] columns = lookup->kind == LookupKind::Exists ? lookup->columns : lookup->columns[1:];
+        if (lookup->kind == LookupKind::In) {
+            columns[] = lookup->columns[0];
+        }
+        Batch rows = new Batch(columns, lookup->size);
+        Node[] nodes = [];
+        Column[] converted = [];
+        foreach (probes as index => probe) {
+            Node node = this->compile(probe);
+            Node theirs = new SlotNode(columns[index]->type, index);
+            Type type = comparable(node, theirs, lookup->kind == LookupKind::In
+                && index == len(probes) - 1 ? "IN" : "=");
+            nodes[] = convert(node, type);
+            converted[] = spelled_out(convert(theirs, type)->eval(rows), lookup->size);
+        }
+        return new LookupNode(lookup, nodes, converted);
     }
 
     private function oneOf(Expr operand, Expr[] values): Node {
@@ -921,7 +1140,7 @@ private function is_aggregate(string name): bool {
     return in_array(["count", "sum", "avg", "min", "max"], name);
 }
 
-private function has_aggregate(Expr value): bool {
+function has_aggregate(Expr value): bool {
     if (value instanceof Expr::Call(name, _, _) && is_aggregate(name)) {
         return true;
     }
@@ -933,6 +1152,36 @@ private function has_aggregate(Expr value): bool {
         return part;
     });
     return found[0];
+}
+
+function has_window(Expr value): bool {
+    if (value instanceof Expr::Window(_, _, _, _, _)) {
+        return true;
+    }
+    bool[] found = [false];
+    value->rebuild(function(Expr part): Expr {
+        found[0] = found[0] || has_window(part);
+        return part;
+    });
+    return found[0];
+}
+
+private function refuse_windows(Expr value, string clause): void {
+    if (has_window(value)) {
+        throw new QueryException("a window function can't be inside " + clause
+            + (clause == "WHERE" || clause == "HAVING"
+                ? ": put the query inside another's FROM, and filter its rows there" : ""));
+    }
+}
+
+// A column with a value for each row, even if they're all the same.
+private function spelled_out(Column column, int size): Column {
+    if (!column->constant) {
+        return column;
+    }
+    Column all = new Column(column->type);
+    all->appendAll(column, size);
+    return all;
 }
 
 private function constant(Value value): Node {

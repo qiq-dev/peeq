@@ -1,0 +1,348 @@
+// Runs queries that have others inside them: the inner ones first, so that
+// what's left is a query on files and on rows that are in memory.
+import QueryException from "./errors";
+import Column, Type, Batch from "./column";
+import Select, From, Item, Order, Expr, Value, Common from "./syntax";
+import Source, ReadOptions, close_sources from "./source";
+import Planner, has_aggregate, has_window from "./planner";
+import Lookup, LookupKind from "./lookup";
+import Answer, answer from "./engine";
+
+// The queries that WITH gives names to, from the last one back, as each can
+// use the ones before it.
+private final class Scope {
+    private ?Answer answer = null;
+
+    function __construct(public Common query, public ?Scope before) {}
+
+    // Its rows. It's only run once, however often it's used.
+    function rows(Queries queries): Answer {
+        Answer rows = this->answer ?? queries->run(this->query->select, this->before);
+        this->answer = rows;
+        string[] names = this->query->columns;
+        if (len(names) == 0) {
+            return rows;
+        }
+        if (len(names) != len(rows->names)) {
+            throw new QueryException(f"{this->query->name} has {len(rows->names)} column(s), but {len(names)} name(s)");
+        }
+        return new Answer(names, rows->rows);
+    }
+}
+
+final class Queries {
+    private bool usedInput = false;
+
+    function __construct(private ReadOptions options, private int jobs) {}
+
+    // Runs a query inside another.
+    function run(Select select, ?Scope scope): Answer {
+        Source[] sources = this->open(select, scope);
+        try {
+            return answer(select, sources, this->jobs);
+        } finally {
+            close_sources(sources);
+        }
+    }
+
+    // Opens what's in a query's FROM, and replaces the queries inside its
+    // expressions with their results.
+    function open(Select select, ?Scope scope = null): Source[] {
+        foreach (select->with as query) {
+            scope = new Scope(query, scope);
+        }
+        Source[] sources = [];
+        try {
+            foreach (select->from as from) {
+                if (len(from->array) == 0) {
+                    sources[] = this->source(from, scope);
+                }
+            }
+            this->replaceAll(select, sources, scope);
+        } catch (Exception e) {
+            close_sources(sources);
+            throw e;
+        }
+        return sources;
+    }
+
+    private function source(From from, ?Scope scope): Source {
+        ?Select inner = from->query;
+        if (inner != null) {
+            Answer rows = this->run(inner, scope);
+            return Source::ofRows(from->alias == "" ? "the query in FROM" : from->alias, rows->names, rows->rows);
+        }
+        ?Scope at = from->quoted ? null : scope;
+        while (at != null) {
+            if (strtolower(at->query->name) == strtolower(from->path)) {
+                Answer rows = at->rows(this);
+                return Source::ofRows(at->query->name, rows->names, rows->rows);
+            }
+            at = at->before;
+        }
+        if (from->path == "-") {
+            if (this->usedInput) {
+                throw new QueryException("standard input can only be read once; give it a name using WITH");
+            }
+            this->usedInput = true;
+        }
+        return new Source(from->path, from->path, this->options);
+    }
+
+    private function replaceAll(Select select, Source[] sources, ?Scope scope): void {
+        Outer outer = new Outer(select, sources);
+        function(Expr): Expr change = fn(Expr value) => this->replace(value, select, outer, scope);
+        foreach (select->from as from) {
+            ?Expr on = from->on;
+            from->on = on == null ? null : change(on);
+        }
+        foreach (select->items as item) {
+            item->value = change(item->value);
+        }
+        ?Expr where = select->where;
+        select->where = where == null ? null : change(where);
+        select->groupBy = array_map(select->groupBy, change);
+        ?Expr having = select->having;
+        select->having = having == null ? null : change(having);
+        foreach (select->orderBy as order) {
+            order->value = change(order->value);
+        }
+    }
+
+    private function replace(Expr value, Select select, Outer outer, ?Scope scope): Expr {
+        if (value instanceof Expr::Subquery(kind, operand, inner)) {
+            ?Expr probe = operand == null ? null : this->replace(operand, select, outer, scope);
+            Source[] sources = this->open(inner, scope);
+            try {
+                return this->result(kind, probe, inner, sources, select, outer);
+            } finally {
+                close_sources(sources);
+            }
+        }
+        return value->rebuild(fn(Expr part) => this->replace(part, select, outer, scope));
+    }
+
+    // Runs a query that's in an expression, and returns what goes in its
+    // place.
+    private function result(LookupKind kind, ?Expr operand, Select inner, Source[] sources, Select select,
+        Outer outer): Expr {
+        Expr[] probes = [];
+        Expr[] keys = [];
+        this->correlate(kind, inner, new Outer(inner, sources), outer, probes, keys);
+        if (len(keys) == 0 && kind != LookupKind::In) {
+            if (kind == LookupKind::Exists) {
+                if (inner->limit < 0) {
+                    inner->limit = 1;
+                }
+                return Expr::Literal(Value::Bool(answer(inner, sources, this->jobs)->rows->size > 0));
+            }
+            Answer rows = answer(inner, sources, this->jobs);
+            one_column(rows, 0);
+            if (rows->rows->size > 1) {
+                throw new QueryException("a query used as a value gave more than one row; use MIN, MAX, or LIMIT 1");
+            }
+            return Expr::Literal(rows->rows->size == 0 ? Value::Null : value_of(rows->rows->columns[0]));
+        }
+
+        ?Column missing = null;
+        bool first = false;
+        if (len(keys) > 0) {
+            bool aggregated = array_any(inner->items, fn(Item item) => has_aggregate(item->value));
+            ?Expr having = inner->having;
+            aggregated = aggregated || (having != null && has_aggregate(having));
+            bool grouped = aggregated || len(inner->groupBy) > 0;
+            if (kind == LookupKind::Exists) {
+                if (aggregated && len(inner->groupBy) == 0) {
+                    throw new QueryException("EXISTS with an aggregate but no GROUP BY can't refer to the outer query");
+                }
+                if (having == null) {
+                    // Only whether there are rows matters.
+                    inner->items = [];
+                    inner->groupBy = [];
+                    grouped = false;
+                    inner->distinct = true;
+                }
+                inner->orderBy = [];
+            }
+            if (inner->offset > 0 || (kind == LookupKind::In ? inner->limit >= 0 : inner->limit == 0)
+                || (inner->limit > 1 && kind == LookupKind::Value && !aggregated)) {
+                throw new QueryException("a query that refers to the outer one can't have that LIMIT or OFFSET");
+            }
+            if (kind == LookupKind::Value) {
+                first = inner->limit == 1;
+                if (aggregated && len(inner->groupBy) == 0) {
+                    // What it is for rows that match nothing, such as 0 for
+                    // COUNT.
+                    Select empty = inner->copy();
+                    empty->where = Expr::Literal(Value::Bool(false));
+                    Answer none = answer(empty, sources, this->jobs);
+                    one_column(none, 0);
+                    missing = none->rows->size == 0 ? null : none->rows->columns[0];
+                }
+            }
+            inner->limit = -1;
+            foreach (keys as key) {
+                inner->items[] = new Item(key, "key", false);
+                if (grouped) {
+                    inner->groupBy[] = key;
+                }
+            }
+        }
+        Answer rows = answer(inner, sources, this->jobs);
+        if (kind != LookupKind::Exists) {
+            one_column(rows, len(keys));
+        }
+        Column[] columns = kind == LookupKind::Exists
+            ? rows->rows->columns[len(rows->names) - len(keys) :]: rows->rows->columns;
+        Lookup lookup = new Lookup(kind, columns, rows->rows->size);
+        lookup->missing = missing;
+        lookup->first = first;
+        select->lookups[] = lookup;
+        if (operand != null) {
+            probes[] = operand;
+        }
+        return Expr::Lookup(len(select->lookups) - 1, probes);
+    }
+
+    // Finds the conditions in WHERE that tie a query to the outer one, such
+    // as o.user_id = u.id. Takes them out, and adds the outer query's side to
+    // `probes` and the inner one's to `keys`.
+    private function correlate(LookupKind kind, Select inner, Outer own, Outer outer, Expr[] probes,
+        Expr[] keys): void {
+        function(string[]): bool isOuter = fn(string[] name) => !own->has(name) && outer->has(name);
+        Expr[] rest = [];
+        ?Expr where = inner->where;
+        foreach (where == null ? [] : conditions_of(where) as condition) {
+            if (!array_any(names_in(condition), isOuter)) {
+                rest[] = condition;
+                continue;
+            }
+            bool found = false;
+            if (condition instanceof Expr::Binary(op, left, right) && op == "=") {
+                string[][] a = names_in(left);
+                string[][] b = names_in(right);
+                if (len(a) > 0 && array_all(a, isOuter) && !array_any(b, isOuter)) {
+                    probes[] = left;
+                    keys[] = right;
+                    found = true;
+                } else if (len(b) > 0 && array_all(b, isOuter) && !array_any(a, isOuter)) {
+                    probes[] = right;
+                    keys[] = left;
+                    found = true;
+                }
+            }
+            if (!found) {
+                refuse_outer(names_in(condition), isOuter);
+            }
+        }
+        string[] aliases = [];
+        foreach (inner->items as item) {
+            if (kind != LookupKind::Exists) {
+                refuse_outer(names_in(item->value), isOuter);
+            }
+            if (item->named) {
+                aliases[] = strtolower(item->name);
+            }
+        }
+        Expr[] others = inner->groupBy[:];
+        ?Expr having = inner->having;
+        if (having != null) {
+            others[] = having;
+        }
+        foreach (inner->orderBy as order) {
+            others[] = order->value;
+        }
+        foreach (inner->from as from) {
+            ?Expr on = from->on;
+            if (on != null) {
+                others[] = on;
+            }
+        }
+        foreach (others as other) {
+            refuse_outer(names_in(other), fn(string[] name) => isOuter(name)
+                && !(len(name) == 1 && in_array(aliases, strtolower(name[0]))));
+        }
+        if (len(keys) == 0) {
+            return;
+        }
+        if (array_any(inner->items, fn(Item item) => has_window(item->value))) {
+            throw new QueryException("a query with window functions can't refer to the outer one");
+        }
+        ?Expr left = null;
+        foreach (rest as condition) {
+            left = left == null ? condition : Expr::Binary("and", left, condition);
+        }
+        inner->where = left;
+    }
+}
+
+// The names that a query's tables have.
+private final class Outer {
+    private ?Planner planner = null;
+
+    function __construct(private Select select, private Source[] sources) {}
+
+    function has(string[] name): bool {
+        Planner planner = this->planner ?? new Planner(this->select, this->sources);
+        this->planner = planner;
+        return planner->knows(name);
+    }
+}
+
+private function refuse_outer(string[][] names, function(string[]): bool isOuter): void {
+    foreach (names as name) {
+        if (isOuter(name)) {
+            throw new QueryException("a query inside another can only refer to the outer one's " + implode(name, ".")
+                + " in its WHERE, as something that's = to it; use a JOIN instead");
+        }
+    }
+}
+
+private function conditions_of(Expr value): Expr[] {
+    if (value instanceof Expr::Binary(op, left, right) && op == "and") {
+        Expr[] all = conditions_of(left);
+        foreach (conditions_of(right) as condition) {
+            all[] = condition;
+        }
+        return all;
+    }
+    return [value];
+}
+
+private function names_in(Expr value): string[][] {
+    if (value instanceof Expr::Name(parts)) {
+        return [parts];
+    }
+    string[][] names = [];
+    value->rebuild(function(Expr part): Expr {
+        foreach (names_in(part) as name) {
+            names[] = name;
+        }
+        return part;
+    });
+    return names;
+}
+
+private function one_column(Answer rows, int keys): void {
+    int count = len(rows->names) - keys;
+    if (count != 1) {
+        throw new QueryException("a query used as a value or with IN has to select one column, not "
+            + to_string(count));
+    }
+}
+
+private function value_of(Column column): Value {
+    if (column->isNull(0) || column->type == Type::Null) {
+        return Value::Null;
+    }
+    switch (column->type) {
+        case Type::Bool:
+            return Value::Bool(column->ints[0] == 1);
+        case Type::Int:
+            return Value::Int(column->ints[0]);
+        case Type::Double:
+            return Value::Double(column->doubles[0]);
+        default:
+            return Value::Text(column->texts[0]);
+    }
+}

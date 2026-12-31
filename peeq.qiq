@@ -10,10 +10,11 @@
 // "github.com/qiq-dev/peeq/errors".
 import QueryException from "./errors";
 import Column, Type, Batch from "./column";
-import Value, Select, From from "./syntax";
+import Value, Select from "./syntax";
 import parse from "./parser";
-import Source, ReadOptions, open_sources, close_sources from "./source";
+import Source, ReadOptions, close_sources from "./source";
 import Field from "./reader";
+import Queries from "./queries";
 import Answer, answer, write_answer, core_count from "./engine";
 import Format, table from "./output";
 import File, rename, unlink, dirname, basename, path_join, file_exists, is_file, is_dir, filesize from "std/file";
@@ -133,7 +134,7 @@ final class Query {
     // Runs the query and returns its rows, which are all kept in memory.
     function run(): Rows {
         Select select = parse(this->sql, this->values);
-        Source[] sources = this->sources(select);
+        Source[] sources = new Queries(this->options, this->jobCount())->open(select);
         try {
             return new Rows(answer(select, sources, this->jobCount()));
         } finally {
@@ -180,17 +181,12 @@ final class Query {
 
     private function writeRows(File output, Format format): int {
         Select select = parse(this->sql, this->values);
-        Source[] sources = this->sources(select);
+        Source[] sources = new Queries(this->options, this->jobCount())->open(select);
         try {
             return write_answer(select, sources, this->jobCount(), format, output);
         } finally {
             close_sources(sources);
         }
-    }
-
-    private function sources(Select select): Source[] {
-        From[] files = array_filter(select->from, fn(From from) => from->path != "");
-        return open_sources(array_map(files, fn(From from) => from->path), this->options);
     }
 
     private function jobCount(): int {

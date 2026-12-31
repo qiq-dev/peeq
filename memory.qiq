@@ -1,0 +1,118 @@
+// Reads rows that are in memory: those of a query inside another.
+import Column, Type, Batch from "./column";
+import Shape, JsonReader, json_shape from "./json";
+import Window from "./window";
+import BatchReader, Reader, Field from "./reader";
+import min from "std/math";
+
+// The rows' columns, as the keys of a JSON object are.
+function rows_shape(string[] names, Batch rows): Shape {
+    Shape root = new Shape([]);
+    foreach (names as index => name) {
+        Column column = rows->columns[index];
+        Shape shape = new Shape([name]);
+        if (column->type == Type::Json) {
+            // What's inside, for user.name and UNNEST.
+            shape = json_shape(records_window([name], [column], 0, rows->size), true)->find(name) ?? shape;
+        }
+        shape->type = column->type;
+        root->names[] = name;
+        root->inside[] = shape;
+    }
+    return root;
+}
+
+// Some of the rows as JSON objects that have only some of the columns.
+private function records_window(string[] names, Column[] columns, int from, int to): Window {
+    int[] next = [from];
+    return new Window(function(int length): byte[] {
+        string[] parts = [];
+        int end = min(to, next[0] + Reader::ROWS);
+        for (int row = next[0]; row < end; row++) {
+            parts[] = "{";
+            foreach (names as index => name) {
+                parts[] = (index > 0 ? "," : "") + json_encode(name) + ":" + columns[index]->json(row);
+            }
+            parts[] = "}\n";
+        }
+        next[0] = end;
+        return string_to_bytes(implode(parts, ""));
+    });
+}
+
+final class MemoryReader extends BatchReader {
+    private int at;
+    // The columns with something inside them that's wanted, and the fields
+    // that are.
+    private string[] outer = [];
+    private Column[] outerColumns = [];
+    private Field[] inner = [];
+
+    function __construct(private string[] names, private Batch rows, private Field[] fields, private int start,
+        private int end) {
+        this->at = start;
+        foreach (fields as field) {
+            if (len(field->path) > 1) {
+                this->inner[] = field;
+                if (!in_array(this->outer, field->path[0])) {
+                    this->outer[] = field->path[0];
+                    this->outerColumns[] = this->column(field);
+                }
+            }
+        }
+    }
+
+    private function column(Field field): Column {
+        foreach (this->names as index => name) {
+            if (name == field->path[0]) {
+                return this->rows->columns[index];
+            }
+        }
+        throw new LogicException("no column " + field->name);
+    }
+
+    function next(): ?Batch {
+        this->firstPosition = this->start;
+        this->position = this->end;
+        if (this->at >= this->end) {
+            return null;
+        }
+        int from = this->at;
+        int to = min(this->end, from + Reader::ROWS);
+        this->at = to;
+        Column[] parsed = [];
+        if (len(this->inner) > 0) {
+            JsonReader reader = new JsonReader(records_window(this->outer, this->outerColumns, from, to), this->inner,
+                Reader::END, null);
+            ?Batch batch = reader->next();
+            parsed = batch == null ? [] : batch->columns;
+        }
+        Column[] columns = [];
+        int next = 0;
+        foreach (this->fields as field) {
+            if (len(field->path) > 1) {
+                columns[] = parsed[next];
+                next++;
+            } else {
+                columns[] = part_of(this->column(field), from, to);
+            }
+        }
+        return new Batch(columns, to - from);
+    }
+}
+
+private function part_of(Column column, int from, int to): Column {
+    Column part = new Column(column->type);
+    part->size = to - from;
+    if (column->type == Type::Double) {
+        part->doubles = column->doubles[from:to];
+    } else if (column->type->isText()) {
+        part->texts = column->texts[from:to];
+    } else {
+        part->ints = column->ints[from:to];
+    }
+    if (len(column->nulls) > 0) {
+        part->nulls = column->nulls[from:to];
+    }
+    return part;
+}

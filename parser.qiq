@@ -2,7 +2,9 @@
 import QueryException from "./errors";
 import Type from "./column";
 import Lexer, Token, TokenKind from "./lexer";
-import Select, From, Item, Order, Expr, Value from "./syntax";
+import Select, From, Item, Order, Expr, Value, Common from "./syntax";
+import LookupKind from "./lookup";
+import Frame, Bound, is_window_function from "./over";
 
 // `parameters` are the values of the query's ? placeholders, in order.
 function parse(string sql, Value[] parameters = []): Select {
@@ -21,10 +23,23 @@ private final class Parser {
         this->tokens = new Lexer(sql)->tokens();
     }
 
+    // The whole query.
     function select(): Select {
+        Select select = this->query();
+        this->takeSymbol(";");
+        if (this->peek()->kind != TokenKind::End) {
+            this->fail("the end of the query");
+        }
+        if (this->used < len(this->parameters)) {
+            throw new QueryException(f"the query has {this->used} ? placeholder(s), but {len(this->parameters)} value(s) were given");
+        }
+        return select;
+    }
+
+    private function query(): Select {
         Select select = new Select();
-        if (this->peek()->isWord("with")) {
-            throw new QueryException("WITH isn't supported");
+        if (this->takeWord("with")) {
+            select->with = this->common();
         }
         this->expectWord("select");
         select->distinct = this->takeWord("distinct");
@@ -61,18 +76,51 @@ private final class Parser {
         if (this->takeWord("offset")) {
             select->offset = this->count("OFFSET");
         }
-        this->takeSymbol(";");
         Token rest = this->peek();
-        if (rest->kind != TokenKind::End) {
-            if (rest->isWord("union") || rest->isWord("intersect") || rest->isWord("except")) {
-                throw new QueryException(strtoupper(rest->text) + " isn't supported yet");
-            }
-            this->fail("the end of the query");
-        }
-        if (this->used < len(this->parameters)) {
-            throw new QueryException(f"the query has {this->used} ? placeholder(s), but {len(this->parameters)} value(s) were given");
+        if (rest->isWord("union") || rest->isWord("intersect") || rest->isWord("except")) {
+            throw new QueryException(strtoupper(rest->text) + " isn't supported yet");
         }
         return select;
+    }
+
+    // The queries that WITH names.
+    private function common(): Common[] {
+        Common[] queries = [];
+        while (true) {
+            string name = this->name("a name");
+            if (strtolower(name) == "recursive" && this->isName()) {
+                throw new QueryException("WITH RECURSIVE isn't supported");
+            }
+            string[] columns = [];
+            if (this->takeSymbol("(")) {
+                while (true) {
+                    columns[] = this->name("a column's name");
+                    if (!this->takeSymbol(",")) {
+                        break;
+                    }
+                }
+                this->expectSymbol(")");
+            }
+            this->expectWord("as");
+            this->expectSymbol("(");
+            queries[] = new Common(name, columns, this->query());
+            this->expectSymbol(")");
+            if (!this->takeSymbol(",")) {
+                return queries;
+            }
+        }
+    }
+
+    // Whether a query comes next, after a bracket.
+    private function atQuery(): bool {
+        return this->peek()->isWord("select") || this->peek()->isWord("with");
+    }
+
+    // The rest of a query in brackets.
+    private function subquery(LookupKind kind, ?Expr operand): Expr {
+        Select select = this->query();
+        this->expectSymbol(")");
+        return Expr::Subquery(kind, operand, select);
     }
 
     // The files, and how they're joined.
@@ -122,10 +170,13 @@ private final class Parser {
     private function source(bool first): From {
         From from = new From();
         Token token = this->peek();
-        if (token->isSymbol("(")) {
-            throw new QueryException("a query inside FROM isn't supported yet");
-        }
-        if (token->isWord("unnest")) {
+        if (this->takeSymbol("(")) {
+            if (!this->atQuery()) {
+                this->fail("SELECT");
+            }
+            from->query = this->query();
+            this->expectSymbol(")");
+        } else if (token->isWord("unnest")) {
             if (first) {
                 throw new QueryException("UNNEST needs a file before it: FROM data.json d, UNNEST(d.items) item");
             }
@@ -144,6 +195,7 @@ private final class Parser {
             }
             this->at++;
             from->path = token->text;
+            from->quoted = token->kind != TokenKind::Path;
         }
         if (this->takeWord("as") || this->isName()) {
             from->alias = this->name("an alias");
@@ -258,7 +310,10 @@ private final class Parser {
                         Expr::Binary("<=", left, high)), not);
                 } else if (this->takeWord("in")) {
                     this->expectSymbol("(");
-                    this->refuseSubquery();
+                    if (this->atQuery()) {
+                        left = negate(this->subquery(LookupKind::In, left), not);
+                        continue;
+                    }
                     Expr[] values = this->list();
                     this->expectSymbol(")");
                     left = negate(Expr::OneOf(left, values), not);
@@ -324,7 +379,9 @@ private final class Parser {
                 return this->column(token->text);
             case TokenKind::Symbol:
                 if (token->text == "(") {
-                    this->refuseSubquery();
+                    if (this->atQuery()) {
+                        return this->subquery(LookupKind::Value, null);
+                    }
                     Expr inner = this->expression();
                     this->expectSymbol(")");
                     return inner;
@@ -349,6 +406,9 @@ private final class Parser {
                 }
                 if (this->peek()->isSymbol("(") && !is_reserved(word)) {
                     this->at++;
+                    if (word == "exists" && this->atQuery()) {
+                        return this->subquery(LookupKind::Exists, null);
+                    }
                     return word == "cast" ? this->cast() : this->call(word);
                 }
                 if (!is_reserved(word)) {
@@ -376,20 +436,88 @@ private final class Parser {
 
     // The arguments of a function, after its (.
     private function call(string name): Expr {
-        if (this->takeSymbol(")")) {
-            return Expr::Call(name, [], false);
-        }
+        bool distinct = false;
+        Expr[] arguments = [];
         if (this->takeSymbol("*")) {
-            this->expectSymbol(")");
-            return Expr::Call(name, [Expr::Star], false);
+            arguments = [Expr::Star];
+        } else if (!this->peek()->isSymbol(")")) {
+            distinct = this->takeWord("distinct");
+            arguments = this->list();
         }
-        bool distinct = this->takeWord("distinct");
-        Expr[] arguments = this->list();
         this->expectSymbol(")");
-        if (this->peek()->isWord("over")) {
-            throw new QueryException("window functions (OVER) aren't supported yet");
+        if (this->peek()->isWord("over") && this->tokens[this->at + 1]->kind == TokenKind::Word
+            && !this->tokens[this->at + 1]->isWord("from")) {
+            throw new QueryException("WINDOW isn't supported: put what's in it in the brackets of OVER (...)");
         }
-        return Expr::Call(name, arguments, distinct);
+        if (!this->peek()->isWord("over") || !this->tokens[this->at + 1]->isSymbol("(")) {
+            return Expr::Call(name, arguments, distinct);
+        }
+        if (!is_window_function(name)) {
+            throw new QueryException("there's no window function " + strtoupper(name));
+        }
+        if (distinct) {
+            throw new QueryException("DISTINCT isn't supported in a window function");
+        }
+        this->at += 2;
+        return this->window(name, arguments);
+    }
+
+    // What's in the brackets of OVER (...).
+    private function window(string name, Expr[] arguments): Expr {
+        Expr[] partition = [];
+        Expr[] orders = [];
+        Frame frame = new Frame();
+        if (this->takeWord("partition")) {
+            this->expectWord("by");
+            partition = this->list();
+        }
+        if (this->takeWord("order")) {
+            this->expectWord("by");
+            while (true) {
+                Order order = this->order();
+                orders[] = order->value;
+                frame->descending[] = order->descending;
+                frame->nullsFirst[] = order->nullsFirst;
+                if (!this->takeSymbol(",")) {
+                    break;
+                }
+            }
+        }
+        if (this->peek()->isWord("groups")) {
+            throw new QueryException("GROUPS isn't supported in OVER: use ROWS or RANGE");
+        }
+        if (this->peek()->isWord("rows") || this->peek()->isWord("range")) {
+            frame->rows = this->take()->isWord("rows");
+            if (this->takeWord("between")) {
+                frame->start = this->bound(frame->rows, true);
+                this->expectWord("and");
+                frame->end = this->bound(frame->rows, false);
+            } else {
+                frame->start = this->bound(frame->rows, true);
+            }
+        }
+        this->expectSymbol(")");
+        return Expr::Window(name, arguments, partition, orders, frame);
+    }
+
+    private function bound(bool rows, bool isStart): Bound {
+        if (this->takeWord("unbounded")) {
+            this->expectWord(isStart ? "preceding" : "following");
+            return Bound::Unbounded;
+        }
+        if (this->takeWord("current")) {
+            this->expectWord("row");
+            return Bound::Current;
+        }
+        if (!rows) {
+            throw new QueryException("RANGE can only have UNBOUNDED and CURRENT ROW: use ROWS for a number of rows");
+        }
+        int count = this->count("ROWS");
+        if (this->takeWord("preceding")) {
+            return Bound::Rows(-count);
+        }
+        this->expectWord("following");
+        return Bound::Rows(count);
     }
 
     private function cast(): Expr {
@@ -435,12 +563,6 @@ private final class Parser {
         }
         this->expectWord("end");
         return Expr::When(conditions, results, otherwise);
-    }
-
-    private function refuseSubquery(): void {
-        if (this->peek()->isWord("select")) {
-            throw new QueryException("a query inside another isn't supported yet");
-        }
     }
 
     private function peek(): Token {

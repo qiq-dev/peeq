@@ -11,7 +11,7 @@ final class Range {
 }
 
 // How two constants of the same type compare: below 0 if `a` is less.
-private function order_of(Column a, Column b): int {
+function order_of(Column a, Column b): int {
     if (a->type == Type::Double) {
         double x = a->doubles[0];
         double y = b->doubles[0];

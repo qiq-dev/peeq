@@ -1,0 +1,126 @@
+// The results of a query inside an expression: each row looks up its own.
+import QueryException from "./errors";
+import Column, Type, Batch from "./column";
+import Grouper from "./groups";
+import Node, Range, order_of from "./nodes";
+
+enum LookupKind {
+    // Its value, for (SELECT ...).
+    case Value;
+    // Whether a value is one of its, for IN (SELECT ...).
+    case In;
+    // Whether it has rows, for EXISTS (SELECT ...).
+    case Exists;
+}
+
+// A query's rows: its value, unless it's for EXISTS, and then what the outer
+// query's row has to be equal to.
+final class Lookup {
+    // For Value: only the first row for each key counts, rather than there
+    // having to be one.
+    public bool first = false;
+    // For Value: what it is without rows, if that isn't null.
+    public ?Column missing = null;
+
+    function __construct(public LookupKind kind, public Column[] columns, public int size) {}
+
+    function type(): Type {
+        return this->kind == LookupKind::Value ? this->columns[0]->type : Type::Bool;
+    }
+}
+
+final class LookupNode extends Node {
+    private Grouper keys;
+    // For Value, the row with each key's value.
+    private int[] rows = [];
+    // For In, the keys with their values, and which keys have a null value.
+    private Grouper pairs;
+    private bool[] hasNull = [];
+    private Column value;
+
+    // `probes` and `columns` are what has to be equal, as the same types;
+    // for In, the value is the last of each.
+    function __construct(private Lookup lookup, private Node[] probes, private Column[] columns) {
+        parent::__construct(lookup->type());
+        int size = lookup->size;
+        bool isIn = lookup->kind == LookupKind::In;
+        Column[] keys = isIn ? columns[ : len(columns) - 1]: columns;
+        this->value = lookup->kind == LookupKind::Value ? lookup->columns[0] : new Column(Type::Bool);
+        this->pairs = new Grouper(array_map(columns, fn(Column column) => column->type));
+        this->keys = new Grouper(array_map(keys, fn(Column column) => column->type));
+        int[] numbers = size == 0 ? [] : this->keys->numbers(keys, size);
+        if (isIn && size > 0) {
+            this->pairs->numbers(columns, size);
+            this->hasNull = new bool[this->keys->size];
+            Column values = columns[len(columns) - 1];
+            foreach (numbers as row => number) {
+                if (values->isNull(row)) {
+                    this->hasNull[number] = true;
+                }
+            }
+        }
+        if (lookup->kind == LookupKind::Value) {
+            foreach (numbers as row => number) {
+                if (number == len(this->rows)) {
+                    this->rows[] = row;
+                } else if (!lookup->first && !array_any(keys, fn(Column key) => key->isNull(row))) {
+                    throw new QueryException("a query used as a value gave more than one row; use MIN, MAX, or LIMIT 1");
+                }
+            }
+        }
+    }
+
+    function eval(Batch batch): Column {
+        int size = batch->size;
+        Column[] probes = array_map(this->probes, fn(Node probe) => probe->eval(batch));
+        if (this->lookup->kind == LookupKind::Value) {
+            Column result = new Column(this->type);
+            Column missing = this->lookup->missing ?? Column::allNull(this->type);
+            foreach (this->keys->lookup(probes, size) as number) {
+                result->append(number < 0 ? missing : this->value, number < 0 ? 0 : this->rows[number]);
+            }
+            return result;
+        }
+        Column result = Column::sized(Type::Bool, size);
+        if (this->lookup->size == 0) {
+            return result;
+        }
+        int[] found = this->lookup->kind == LookupKind::In ? this->pairs->lookup(probes, size)
+            : this->keys->lookup(probes, size);
+        for (int row = 0; row < size; row++) {
+            result->ints[row] = found[row] >= 0 ? 1 : 0;
+        }
+        if (this->lookup->kind == LookupKind::In) {
+            // A value that isn't found might be one that's null.
+            Column value = probes[len(probes) - 1];
+            int[] numbers = this->keys->lookup(probes[:len(probes) - 1], size);
+            for (int row = 0; row < size; row++) {
+                if (found[row] < 0 && numbers[row] >= 0 && (value->isNull(row) || this->hasNull[numbers[row]])) {
+                    result->setNull(row);
+                }
+            }
+        }
+        return result;
+    }
+
+    function mayHold(?Range[] slots): bool {
+        if (this->lookup->kind != LookupKind::In) {
+            return true;
+        }
+        ?Range range = this->probes[len(this->probes) - 1]->range(slots);
+        if (range == null) {
+            return true;
+        }
+        Column values = this->columns[len(this->columns) - 1];
+        for (int row = 0; row < values->size && !range->none; row++) {
+            if (!values->isNull(row)) {
+                Column value = new Column(values->type);
+                value->append(values, row);
+                if (order_of(range->low, value) <= 0 && order_of(range->high, value) >= 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}

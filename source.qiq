@@ -1,7 +1,8 @@
 // A file to query: what format it's in, what columns it has, and how to
 // read parts of it.
 import QueryException, RecordException from "./errors";
-import Column, Type, common_type from "./column";
+import Column, Type, Batch, common_type from "./column";
+import MemoryReader, rows_shape from "./memory";
 import Window from "./window";
 import Reader, BatchReader, Field, Piece from "./reader";
 import CsvReader, CsvLayout, csv_layout, guess_delimiter from "./csv";
@@ -61,9 +62,26 @@ final class Source {
     // Where standard input was saved.
     private string saved = "";
 
+    // For rows in memory, those and their columns' names.
+    private ?Batch rows = null;
+    private string[] names = [];
+
+    // Rows in memory, as if they were a file.
+    static function ofRows(string name, string[] names, Batch rows): Source {
+        return new Source(name, "", new ReadOptions(), names, rows);
+    }
+
     // `name` is what messages call the file.
-    function __construct(public string name, private string path, ReadOptions options) {
+    function __construct(public string name, private string path, ReadOptions options, string[] names = [],
+        ?Batch rows = null) {
         this->shape = new Shape([]);
+        if (rows != null) {
+            this->rows = rows;
+            this->names = names;
+            this->shape = rows_shape(names, rows);
+            this->shaped = true;
+            return;
+        }
         (string file, string inside) = split_path(path);
         this->path = file;
         this->inside = inside;
@@ -249,6 +267,10 @@ final class Source {
 
     // Roughly how much there is to read.
     function weight(): int {
+        ?Batch rows = this->rows;
+        if (rows != null) {
+            return rows->size * 16 * len(rows->columns);
+        }
         if (this->parquet != null) {
             // It's compressed too, but quicker to read.
             return this->size * 4;
@@ -336,6 +358,15 @@ final class Source {
     // The file in up to `count` pieces. Those of a Parquet file depend on
     // what the filter leaves to read.
     function pieces(int count, Field[] fields, ?Filter filter): Piece[] {
+        ?Batch rows = this->rows;
+        if (rows != null) {
+            int parts = rows->size < 200000 ? 1 : count;
+            Piece[] pieces = [];
+            for (int part = 0; part < parts; part++) {
+                pieces[] = new Piece(rows->size * part / parts, rows->size * (part + 1) / parts, false);
+            }
+            return pieces;
+        }
         ?ParquetFile parquet = this->parquet;
         if (parquet != null) {
             return split_rows(parquet, this->size, count, fields, filter);
@@ -353,6 +384,10 @@ final class Source {
     // Reads a piece's records. With `every`, a JSON key that isn't one of
     // the fields throws NewKeyException.
     function reader(Piece piece, Field[] fields, bool every, ?Filter filter): BatchReader {
+        ?Batch rows = this->rows;
+        if (rows != null) {
+            return new MemoryReader(this->names, rows, fields, piece->start, min(piece->end, rows->size));
+        }
         ?ParquetFile parquet = this->parquet;
         if (parquet != null) {
             return new ParquetReader(parquet, fields, piece->start, min(piece->end, parquet->rows), filter);
@@ -403,23 +438,6 @@ final class Source {
         }
         return f"{this->name}, line {line}: {message}";
     }
-}
-
-// Opens a query's files.
-function open_sources(string[] paths, ReadOptions options): Source[] {
-    Source[] sources = [];
-    try {
-        foreach (paths as index => path) {
-            if (path == "-" && in_array(paths[:index], "-")) {
-                throw new QueryException("standard input can only be read once");
-            }
-            sources[] = new Source(path, path, options);
-        }
-    } catch (Exception e) {
-        close_sources(sources);
-        throw e;
-    }
-    return sources;
 }
 
 function close_sources(Source[] sources): void {
