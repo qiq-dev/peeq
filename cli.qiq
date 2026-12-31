@@ -12,6 +12,8 @@ function usage(): string {
 Runs SQL on a CSV or JSON file:
 
   peeq "select country, count(*) from users.csv group by country"
+  peeq "select name, total from users.csv u join orders.json o on o.user_id = u.id"
+  peeq "select b.title, c.title from data.json:books b, unnest(b.chapters) c"
 
 With just a file, shows its columns and first rows. The file can be gzipped,
 and - is standard input. For an array inside a JSON object, put its name after

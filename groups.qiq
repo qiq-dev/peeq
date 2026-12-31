@@ -30,6 +30,23 @@ final class Grouper {
         this->pairs = array_map(types, function(Type type): map[int, int] { return {}; });
     }
 
+    // The numbers of combinations that have been seen: -1 for others, and
+    // for any with a null in them.
+    function lookup(Column[] columns, int count): int[] {
+        if (len(columns) == 0) {
+            return new int[count];
+        }
+        int[] numbers = this->dictionaries[0]->lookup(columns[0], count);
+        for (int index = 1; index < len(columns); index++) {
+            int[] next = this->dictionaries[index]->lookup(columns[index], count);
+            map[int, int] pairs = this->pairs[index];
+            for (int row = 0; row < count; row++) {
+                numbers[row] = numbers[row] < 0 || next[row] < 0 ? -1 : pairs[(numbers[row] << 32) | next[row]] ?? -1;
+            }
+        }
+        return numbers;
+    }
+
     // Each row's combination.
     function numbers(Column[] columns, int count): int[] {
         if (len(columns) == 0) {
@@ -64,6 +81,26 @@ final class Grouper {
 
 // Numbers a column's different values, from 0.
 private final class Dictionary {
+    // The numbers of values that have been seen: -1 for others, and nulls.
+    function lookup(Column column, int count): int[] {
+        int[] numbers = new int[count];
+        int step = column->constant ? 0 : 1;
+        bool nulls = len(column->nulls) > 0;
+        for (int row = 0; row < count; row++) {
+            int at = row * step;
+            if (nulls && column->nulls[at]) {
+                numbers[row] = -1;
+            } else if (column->type->isText()) {
+                numbers[row] = this->texts[column->texts[at]] ?? -1;
+            } else if (column->type == Type::Double) {
+                numbers[row] = this->doubles[column->doubles[at]] ?? -1;
+            } else {
+                numbers[row] = this->ints[column->ints[at]] ?? -1;
+            }
+        }
+        return numbers;
+    }
+
     private map[string, int] texts = {};
     private map[int, int] ints = {};
     private map[double, int] doubles = {};

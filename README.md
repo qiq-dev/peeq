@@ -56,6 +56,7 @@ peeq reads CSV, TSV, JSON (an array of objects), and JSON Lines, gzipped or not.
 
 ```text
 SELECT [DISTINCT] ... FROM file [alias]
+[[LEFT] JOIN file [alias] ON ... | USING (...)] [, UNNEST(column) [alias]]
 [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ... [DESC] [NULLS FIRST]] [LIMIT n] [OFFSET n]
 ```
 
@@ -71,7 +72,35 @@ SELECT [DISTINCT] ... FROM file [alias]
 - Column names match whatever their case. Put one with spaces in double quotes: `"First Name"`.
 - Nulls sort last, unless you say `NULLS FIRST`.
 
-It doesn't do joins, subqueries, or window functions yet, and it can't change a file with `INSERT`, `UPDATE`, or `DELETE`.
+### Joins
+
+```sql
+select u.name, sum(o.total) as spent
+from users.csv u
+join orders.json o on o.user_id = u.id
+group by u.name
+```
+
+Any number of files can be joined, in any mix of formats, with `JOIN`, `LEFT JOIN`, and `CROSS JOIN` (or a comma). Without an alias, a file's name stands for it: `users.name` for `users.csv`, and `books.title` for `library.json:books`. `RIGHT JOIN` and `FULL JOIN` aren't supported yet.
+
+One file is read a part at a time, and the others are kept in memory. That's the largest one, unless there's a `LEFT JOIN`: then it's the first, so put the largest first if you can. Joins are quick when `ON` has an `=` between the files. With only other conditions, every pair of rows is tried.
+
+The order of a join's rows isn't fixed unless there's an `ORDER BY`.
+
+### Arrays inside rows
+
+`UNNEST` makes a row of each element of a JSON array:
+
+```sql
+select b.title, c.title as chapter
+from library.json:books b, unnest(b.chapters) c
+```
+
+If the elements are objects, their keys are its columns. Otherwise the alias is the element itself: `from posts.json p, unnest(p.tags) tag where tag = 'sql'`. A row whose array is empty or missing is left out, unless you write `LEFT JOIN UNNEST(...)`. An array inside an element can be unnested in turn.
+
+### Not yet
+
+It doesn't do subqueries or window functions, and it can't change a file with `INSERT`, `UPDATE`, or `DELETE`.
 
 ## Options
 
@@ -83,6 +112,8 @@ It doesn't do joins, subqueries, or window functions yet, and it can't change a 
 | `-d`, `--delimiter <char>` | Says what's between a CSV file's fields |
 | `--no-header` | The first line isn't names: the columns are `column1`, `column2`, and so on |
 | `-j`, `--jobs <count>` | How many processes to use (default: one per core) |
+
+In a join, `-i`, `-d`, and `--no-header` go for every file.
 
 A table cuts long text to 60 characters. The other formats never do.
 
@@ -144,7 +175,7 @@ Against [DuckDB](https://duckdb.org/) 1.4.3, the fastest tool of this kind that 
 
 The CSV file has 5 million rows (293 MB) and the JSON Lines file 2 million (255 MB). Both are made up, and were already in the disk cache. Each time is the best of five.
 
-DuckDB does far more, and is much quicker when there are many groups. peeq is 2 MB to its 57 MB, and starts faster.
+DuckDB does far more, and is much quicker when there are many groups. Joining 5 million rows to 200,000 users and their 50 teams took peeq 0.52 s and DuckDB 0.34 s. peeq is 2 MB to its 57 MB, and starts faster.
 
 A large file is shared among processes, except for a gzipped one, or a JSON array that doesn't start each object on a new line.
 

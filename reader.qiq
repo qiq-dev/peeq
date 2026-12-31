@@ -6,13 +6,16 @@ import Window from "./window";
 // A column to read from a file: where it is (its position in a CSV file's
 // header, or the keys that lead to it in JSON), and the type its values have.
 class Field {
+    // Which column it is of the rows a query works on.
+    public int slot = 0;
+
     function __construct(public string name, public string[] path, public int position, public Type type) {}
 }
 
 // Thrown when a value doesn't fit the type its column was thought to have:
-// the query starts again with a wider one.
+// the query starts again with a wider one. `slot` is the column's.
 private class MisfitException extends RuntimeException {
-    function __construct(public int field, public Type type) {
+    function __construct(public int slot, public Type type) {
         parent::__construct("a value doesn't fit its column's type");
     }
 }
@@ -115,7 +118,7 @@ abstract class Reader {
     }
 
     protected function misfit(int field, Type found): void {
-        throw new MisfitException(field, common_type(this->fields[field]->type, found));
+        throw new MisfitException(this->fields[field]->slot, common_type(this->fields[field]->type, found));
     }
 }
 

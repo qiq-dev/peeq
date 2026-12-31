@@ -10,9 +10,9 @@
 // "github.com/qiq-dev/peeq/errors".
 import QueryException from "./errors";
 import Column, Type, Batch from "./column";
-import Value, Select from "./syntax";
+import Value, Select, From from "./syntax";
 import parse from "./parser";
-import Source, ReadOptions from "./source";
+import Source, ReadOptions, open_sources, close_sources from "./source";
 import Field from "./reader";
 import Answer, answer, write_answer, core_count from "./engine";
 import Format, table from "./output";
@@ -100,8 +100,8 @@ final class Query {
         return this;
     }
 
-    // Reads the file as "csv", "tsv", "json", or "jsonl", whatever its name
-    // and contents suggest.
+    // Reads the files as "csv", "tsv", "json", or "jsonl", whatever their
+    // names and contents suggest.
     function format(string format): Query {
         this->options->format = format;
         return this;
@@ -133,11 +133,11 @@ final class Query {
     // Runs the query and returns its rows, which are all kept in memory.
     function run(): Rows {
         Select select = parse(this->sql, this->values);
-        Source source = new Source(select->path, select->path, this->options);
+        Source[] sources = this->sources(select);
         try {
-            return new Rows(answer(select, source, this->jobCount()));
+            return new Rows(answer(select, sources, this->jobCount()));
         } finally {
-            source->close();
+            close_sources(sources);
         }
     }
 
@@ -180,12 +180,17 @@ final class Query {
 
     private function writeRows(File output, Format format): int {
         Select select = parse(this->sql, this->values);
-        Source source = new Source(select->path, select->path, this->options);
+        Source[] sources = this->sources(select);
         try {
-            return write_answer(select, source, this->jobCount(), format, output);
+            return write_answer(select, sources, this->jobCount(), format, output);
         } finally {
-            source->close();
+            close_sources(sources);
         }
+    }
+
+    private function sources(Select select): Source[] {
+        From[] files = array_filter(select->from, fn(From from) => from->path != "");
+        return open_sources(array_map(files, fn(From from) => from->path), this->options);
     }
 
     private function jobCount(): int {

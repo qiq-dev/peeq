@@ -2,7 +2,7 @@
 import QueryException from "./errors";
 import Type from "./column";
 import Lexer, Token, TokenKind from "./lexer";
-import Select, Item, Order, Expr, Value from "./syntax";
+import Select, From, Item, Order, Expr, Value from "./syntax";
 
 // `parameters` are the values of the query's ? placeholders, in order.
 function parse(string sql, Value[] parameters = []): Select {
@@ -35,7 +35,7 @@ private final class Parser {
             }
         }
         this->expectWord("from");
-        this->source(select);
+        this->sources(select);
         if (this->takeWord("where")) {
             select->where = this->expression();
         }
@@ -75,29 +75,93 @@ private final class Parser {
         return select;
     }
 
-    private function source(Select select): void {
+    // The files, and how they're joined.
+    private function sources(Select select): void {
+        select->from[] = this->source(true);
+        while (true) {
+            if (this->takeSymbol(",")) {
+                select->from[] = this->source(false);
+                continue;
+            }
+            bool left = false;
+            bool cross = false;
+            if (this->takeWord("left")) {
+                this->takeWord("outer");
+                left = true;
+            } else if (this->takeWord("cross")) {
+                cross = true;
+            } else if (this->peek()->isWord("right") || this->peek()->isWord("full")) {
+                throw new QueryException(strtoupper(this->peek()->text) + " JOIN isn't supported yet"
+                    + (this->peek()->isWord("right") ? ": swap the files, and use LEFT JOIN" : ""));
+            } else if (!this->takeWord("inner") && !this->peek()->isWord("join")) {
+                return;
+            }
+            this->expectWord("join");
+            From from = this->source(false);
+            from->left = left;
+            if (!cross) {
+                if (this->takeWord("on")) {
+                    from->on = this->expression();
+                } else if (this->takeWord("using")) {
+                    this->expectSymbol("(");
+                    while (true) {
+                        from->using[] = this->name("a column's name");
+                        if (!this->takeSymbol(",")) {
+                            break;
+                        }
+                    }
+                    this->expectSymbol(")");
+                } else if (len(from->array) == 0) {
+                    this->fail("ON or USING, to say which rows go together,");
+                }
+            }
+            select->from[] = from;
+        }
+    }
+
+    private function source(bool first): From {
+        From from = new From();
         Token token = this->peek();
         if (token->isSymbol("(")) {
             throw new QueryException("a query inside FROM isn't supported yet");
         }
-        if (!in_array([TokenKind::Path, TokenKind::Text, TokenKind::Name], token->kind)) {
-            this->fail("a file");
+        if (token->isWord("unnest")) {
+            if (first) {
+                throw new QueryException("UNNEST needs a file before it: FROM data.json d, UNNEST(d.items) item");
+            }
+            this->at++;
+            this->expectSymbol("(");
+            if (this->primary() instanceof Expr::Name(parts)) {
+                from->array = parts;
+            }
+            if (len(from->array) == 0) {
+                throw new QueryException("UNNEST takes the name of a column, such as UNNEST(d.items)");
+            }
+            this->expectSymbol(")");
+        } else {
+            if (!in_array([TokenKind::Path, TokenKind::Text, TokenKind::Name], token->kind)) {
+                this->fail("a file");
+            }
+            this->at++;
+            from->path = token->text;
         }
-        this->at++;
-        select->path = token->text;
         if (this->takeWord("as") || this->isName()) {
-            select->alias = this->name("an alias");
+            from->alias = this->name("an alias");
         }
-        Token next = this->peek();
-        if (next->isSymbol(",") || (next->kind == TokenKind::Word
-            && in_array(["join", "inner", "left", "right", "full", "cross"], strtolower(next->text)))) {
-            throw new QueryException("joins aren't supported yet: a query reads one file");
-        }
+        return from;
     }
 
     private function item(): Item {
         if (this->takeSymbol("*")) {
             return new Item(Expr::Star, "*", false);
+        }
+        // users.*
+        Token table = this->peek();
+        if ((table->kind == TokenKind::Word || table->kind == TokenKind::Name)
+            && this->tokens[this->at + 1]->isSymbol(".")
+            && this->tokens[this->at + 2]->isSymbol("*")) {
+            this->at += 3;
+            return new Item(Expr::AllOf(table->text), "*", false);
         }
         int start = this->peek()->start;
         Expr value = this->expression();

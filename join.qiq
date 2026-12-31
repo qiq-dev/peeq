@@ -1,0 +1,252 @@
+// Joins one table to the rows of others.
+import QueryException, RecordException from "./errors";
+import Column, Type, Batch from "./column";
+import Plan, Step, Table from "./planner";
+import Reader, Field from "./reader";
+import JsonReader, unnest_elements from "./json";
+import Window from "./window";
+import Grouper from "./groups";
+import Node from "./nodes";
+
+// Puts a table's columns where the query's expressions look for them. The
+// other tables' are null.
+function spread(Batch batch, Field[] fields, int width): Batch {
+    Column[] columns = array_repeat(Column::allNull(Type::Null), width);
+    foreach (fields as index => field) {
+        columns[field->slot] = batch->columns[index];
+    }
+    return new Batch(columns, batch->size);
+}
+
+// The rows for which a condition is true.
+private function keep(Batch batch, Node condition): Batch {
+    Column holds = condition->eval(batch);
+    if (holds->constant) {
+        return holds->ints[0] == 1 && !holds->isNull(0) ? batch : new Batch(batch->columns, 0);
+    }
+    int[] rows = [];
+    int[] values = holds->ints;
+    if (len(holds->nulls) == 0) {
+        for (int row = 0; row < batch->size; row++) {
+            if (values[row] == 1) {
+                rows[] = row;
+            }
+        }
+    } else {
+        for (int row = 0; row < batch->size; row++) {
+            if (values[row] == 1 && !holds->nulls[row]) {
+                rows[] = row;
+            }
+        }
+    }
+    return len(rows) == batch->size ? batch : batch->pick(rows);
+}
+
+// A table to join, with its rows if it's a file. An array's come from the
+// rows it's joined to.
+final class Joined {
+    // How many joined rows to pass on at once, more or less.
+    const int ROWS = 4096;
+
+    private Table table;
+    private Batch rows;
+    // Numbers the values of the keys. The rows with each are `first` of its
+    // number, then `following` of that row, and so on until -1.
+    private Grouper keys;
+    private int[] first = [];
+    private int[] last = [];
+    private int[] following = [];
+
+    function __construct(private Plan plan, private Step step) {
+        this->table = step->table;
+        this->rows = Batch::empty(array_map(step->table->fields, fn(Field field) => field->type));
+        this->keys = new Grouper(array_map(step->keys, fn(Node key) => key->type));
+    }
+
+    // Adds some of the file's rows.
+    function add(Batch batch): void {
+        Field[] fields = this->table->fields;
+        Batch rows = spread(batch, fields, len(this->plan->fields));
+        ?Node before = this->step->before;
+        if (before != null) {
+            rows = keep(rows, before);
+        }
+        if (rows->size == 0) {
+            return;
+        }
+        Batch kept = rows;
+        int[] numbers = this->keys->numbers(array_map(this->step->keys, fn(Node key) => key->eval(kept)), kept->size);
+        while (len(this->first) < this->keys->size) {
+            this->first[] = -1;
+            this->last[] = -1;
+        }
+        int row = this->rows->size;
+        foreach (numbers as number) {
+            if (this->last[number] < 0) {
+                this->first[number] = row;
+            } else {
+                this->following[this->last[number]] = row;
+            }
+            this->last[number] = row;
+            this->following[] = -1;
+            row++;
+        }
+        this->rows->append(new Batch(array_map(fields, fn(Field field) => kept->columns[field->slot]), kept->size));
+    }
+
+    function finish(): void {
+        this->last = [];
+        if (len(this->first) == 0) {
+            // Without keys, every row looks for number 0.
+            this->first[] = -1;
+        }
+    }
+
+    // Joins rows to the table's, and passes on the results, some at a time.
+    function join(Batch rows, function(Batch): void next): void {
+        if (this->table->element != null) {
+            this->unnest(rows, next);
+            return;
+        }
+        int[] numbers = this->keys->lookup(array_map(this->step->probes,
+            fn(Node probe) => probe->eval(rows)), rows->size);
+        int[] left = [];
+        int[] right = [];
+        bool outer = this->table->left;
+        int[] first = this->first;
+        int[] following = this->following;
+        for (int row = 0; row < rows->size; row++) {
+            int match = numbers[row] < 0 ? -1 : first[numbers[row]];
+            if (match < 0 && outer) {
+                left[] = row;
+                right[] = -1;
+            }
+            while (match >= 0) {
+                left[] = row;
+                right[] = match;
+                match = following[match];
+                if (!outer && len(left) >= Joined::ROWS) {
+                    this->pass(rows, left, this->rows, right, next);
+                    left = [];
+                    right = [];
+                }
+            }
+            // A LEFT JOIN has to see all of a row's matches at once, to know
+            // whether it has any.
+            if (len(left) >= Joined::ROWS) {
+                this->pass(rows, left, this->rows, right, next);
+                left = [];
+                right = [];
+            }
+        }
+        this->pass(rows, left, this->rows, right, next);
+    }
+
+    // Joins each row to the elements of its array.
+    private function unnest(Batch rows, function(Batch): void next): void {
+        Column arrays = rows->columns[this->table->array];
+        bool outer = this->table->left;
+        int[] left = [];
+        int[] right = [];
+        byte[] records = [];
+        int elements = 0;
+        for (int row = 0; row < rows->size; row++) {
+            int count = arrays->isNull(row)
+                || !arrays->type->isText() ? 0 : unnest_elements(arrays->text(row), records);
+            for (int element = 0; element < count; element++) {
+                left[] = row;
+                right[] = elements;
+                elements++;
+            }
+            if (count == 0 && outer) {
+                left[] = row;
+                right[] = -1;
+            }
+            if (len(left) >= Joined::ROWS || len(records) > 1048576 || row == rows->size - 1) {
+                this->pass(rows, left, this->read(records, elements), right, next);
+                left = [];
+                right = [];
+                records = [];
+                elements = 0;
+            }
+        }
+    }
+
+    // The columns that are wanted of an array's elements.
+    private function read(byte[] records, int count): Batch {
+        Batch rows = Batch::empty(array_map(this->table->fields, fn(Field field) => field->type));
+        if (len(this->table->fields) == 0 && !this->table->every) {
+            rows->size = count;
+            return rows;
+        }
+        bool[] read = [false];
+        Window window = new Window(function(int length): byte[] {
+            byte[] data = read[0] ? [] : records;
+            read[0] = true;
+            return data;
+        });
+        Reader reader = new JsonReader(window, this->table->fields, Reader::END, this->table->every ? [""] : null);
+        try {
+            while (true) {
+                ?Batch batch = reader->next();
+                if (batch == null) {
+                    return rows;
+                }
+                rows->append(batch);
+            }
+        } catch (RecordException e) {
+            throw new QueryException("UNNEST: in an array's element, " + e->getMessage());
+        }
+    }
+
+    // Passes on the rows that join `left` of the rows so far to `right` of
+    // the table's: null if it's -1.
+    private function pass(Batch rows, int[] left, Batch table, int[] right, function(Batch): void next): void {
+        if (len(left) == 0) {
+            return;
+        }
+        ?Node matches = this->step->matches;
+        if (matches != null) {
+            (int[] keptLeft, int[] keptRight) = this->matching(rows, left, table, right, matches);
+            left = keptLeft;
+            right = keptRight;
+        }
+        Batch joined = this->combine(rows, left, table, right);
+        ?Node after = this->step->after;
+        next(after == null ? joined : keep(joined, after));
+    }
+
+    // The pairs of rows for which a LEFT JOIN's conditions hold, and -1 for
+    // rows that have none.
+    private function matching(Batch rows, int[] left, Batch table, int[] right, Node matches): (int[], int[]) {
+        Batch pairs = this->combine(rows, left, table, right);
+        Column holds = matches->eval(pairs);
+        int[] keptLeft = [];
+        int[] keptRight = [];
+        bool any = false;
+        foreach (left as pair => row) {
+            if (right[pair] >= 0 && holds->ints[holds->constant ? 0 : pair] == 1 && !holds->isNull(pair)) {
+                keptLeft[] = row;
+                keptRight[] = right[pair];
+                any = true;
+            }
+            if (pair + 1 == len(left) || left[pair + 1] != row) {
+                if (!any) {
+                    keptLeft[] = row;
+                    keptRight[] = -1;
+                }
+                any = false;
+            }
+        }
+        return (keptLeft, keptRight);
+    }
+
+    private function combine(Batch rows, int[] left, Batch table, int[] right): Batch {
+        Batch joined = rows->pick(left);
+        bool nulls = this->table->left && in_array(right, -1);
+        foreach (this->table->fields as index => field) {
+            joined->columns[field->slot] = nulls ? table->columns[index]->pickOrNull(right) : table->columns[index]->pick(right);
+        }
+        return joined;
+    }
+}

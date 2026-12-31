@@ -4,11 +4,13 @@
 import QueryException from "./errors";
 import Column, Type, Batch, common_type from "./column";
 import Select, Item, Order, Expr, Value from "./syntax";
-import Source from "./source";
+import Source, split_path from "./source";
+import Shape from "./json";
 import Field from "./reader";
 import Aggregate, Accumulator, Groups from "./groups";
 import Node, SlotNode, ConstantNode, ArithmeticNode, CompareNode, LogicNode, NotNode, IsNullNode, OneOfNode, LikeNode,
     WhenNode, CoalesceNode, CastNode, FunctionNode from "./nodes";
+import basename from "std/file";
 
 // Thrown for a name that no column has.
 private class UnknownColumnException extends QueryException {}
@@ -18,11 +20,107 @@ class AggregateCall {
     function __construct(public Aggregate kind, public ?Node value, public Type type) {}
 }
 
-class Plan {
-    // The columns to read.
+// Something in FROM, and the columns that are needed from it.
+class Table {
+    public string alias = "";
+    // Whether the alias was given, rather than made from the file's name.
+    public bool named = false;
+    // Which of the files it's from: for UNNEST, the one the array is in.
+    public int source = 0;
+    // What an array's elements are like, for UNNEST.
+    public ?Shape element = null;
+    // The column with the array, for UNNEST.
+    public int array = -1;
     public Field[] fields = [];
-    // Whether they're all of the file's, for SELECT *.
+    // Whether they're all of its columns, for SELECT *.
     public bool every = false;
+    public bool left = false;
+    // The columns of USING, which are the same as an earlier table's.
+    public string[] merged = [];
+
+    function __construct(private Source from) {}
+
+    function columns(): Field[] {
+        ?Shape element = this->element;
+        if (element == null) {
+            return this->from->columns();
+        }
+        if (len(element->names) == 0) {
+            return [this->whole()];
+        }
+        Field[] fields = [];
+        foreach (element->inside as index => shape) {
+            fields[] = new Field(element->names[index], shape->path, 0, shape->type);
+        }
+        return fields;
+    }
+
+    // UNNEST's elements themselves.
+    function whole(): Field {
+        return new Field(this->alias, [""], 0, this->element?->type ?? Type::Null);
+    }
+
+    function find(string[] parts): ?Field {
+        if (this->element == null) {
+            return this->from->find(parts);
+        }
+        ?Shape shape = this->shapeOf(parts);
+        return shape == null ? null : new Field(implode(shape->path[1:], "."), shape->path, 0, shape->type);
+    }
+
+    function shapeOf(string[] parts): ?Shape {
+        ?Shape shape = this->element;
+        if (shape == null) {
+            return this->from->shapeOf(parts);
+        }
+        foreach (parts as part) {
+            shape = shape?->find(part);
+        }
+        return shape;
+    }
+
+    // Notes that a column has values of a wider type.
+    function widen(Field field, Type type): void {
+        if (this->element == null) {
+            this->from->widen(field, type);
+            return;
+        }
+        ?Shape shape = this->shapeOf(field->path[1:]);
+        if (shape != null) {
+            shape->type = common_type(shape->type, type);
+        }
+    }
+
+    function isMerged(string[] parts): bool {
+        return len(parts) == 1 && array_any(this->merged, fn(string name) => strtolower(name) == strtolower(parts[0]));
+    }
+}
+
+// Joins a table to the rows so far. A file's rows are kept in memory, and
+// found by the values of `keys`; an array's come from each row.
+class Step {
+    // Conditions on the table's own rows, before they're kept.
+    public ?Node before = null;
+    // What has to be equal: in the table's rows, and in the rows so far.
+    public Node[] keys = [];
+    public Node[] probes = [];
+    // What else has to hold for a LEFT JOIN's rows to match.
+    public ?Node matches = null;
+    // Conditions on the joined rows.
+    public ?Node after = null;
+
+    function __construct(public Table table) {}
+}
+
+class Plan {
+    public Table[] tables = [];
+    // The table whose file is read a part at a time. The others are joined
+    // to its rows, in order.
+    public Step[] steps = [];
+    // Every table's columns, by slot.
+    public Field[] fields = [];
+    public Table[] owners = [];
+    // The conditions on the first table.
     public ?Node where = null;
     // For a query with groups: what to group by, and what to work out for
     // each group. `having`, `outputs`, and `orders` are then worked out from
@@ -38,6 +136,8 @@ class Plan {
     public bool[] nullsFirst = [];
     public int limit = -1;
     public int offset = 0;
+
+    function __construct(public Table first) {}
 
     function groups(): Groups {
         return new Groups(array_map(this->keys, fn(Node key) => key->type),
@@ -55,8 +155,15 @@ class Plan {
     }
 }
 
-function make_plan(Select select, Source source): Plan {
-    return new Planner(select, source)->plan();
+function make_plan(Select select, Source[] sources): Plan {
+    return new Planner(select, sources)->plan();
+}
+
+// A condition that has to hold, and the tables it's about, as bits.
+private class Condition {
+    public bool used = false;
+
+    function __construct(public Expr value, public int tables, public string clause) {}
 }
 
 private final class Planner {
@@ -66,20 +173,32 @@ private final class Planner {
     private Expr[] keys = [];
     private Expr[] calls = [];
 
-    function __construct(private Select select, private Source source) {
-        this->plan = new Plan();
+    // The conditions of WHERE and of joins that aren't LEFT JOINs, and those
+    // of each LEFT JOIN.
+    private Condition[] conditions = [];
+    private Condition[][] onConditions = [];
+
+    function __construct(private Select select, private Source[] sources) {
+        this->plan = new Plan(new Table(sources[0]));
     }
 
     function plan(): Plan {
         Plan plan = this->plan;
         Select select = this->select;
+        this->addTables();
         Item[] items = [];
         foreach (select->items as item) {
             if (item->isStar()) {
-                plan->every = true;
-                foreach (this->source->columns() as field) {
-                    items[] = new Item(Expr::Slot(this->slot(field)), field->name, false);
+                foreach (plan->tables as table) {
+                    this->selectAll(table, items, true);
                 }
+            } else if (item->value instanceof Expr::AllOf(name)) {
+                Table[] named = array_filter(plan->tables,
+                    fn(Table table) => strtolower(table->alias) == strtolower(name));
+                if (len(named) == 0) {
+                    throw new QueryException("there's no table '" + name + "' in FROM");
+                }
+                this->selectAll(named[0], items, false);
             } else {
                 items[] = new Item(this->bind(item->value), this->heading(item), item->named);
             }
@@ -88,6 +207,7 @@ private final class Planner {
         if (where != null) {
             where = this->bind(where);
             this->refuseAggregates(where, "WHERE", "; use HAVING");
+            this->split(where, "WHERE", this->conditions);
         }
         foreach (select->groupBy as key) {
             Expr bound = this->bindOutput(key, items, "GROUP BY");
@@ -105,9 +225,7 @@ private final class Planner {
         }
 
         this->types = array_map(plan->fields, fn(Field field) => field->type);
-        if (where != null) {
-            plan->where = this->condition(where, "WHERE");
-        }
+        this->join();
         plan->grouped = len(this->keys) > 0 || having != null
             || array_any(items, fn(Item item) => has_aggregate(item->value))
             || array_any(orders, fn(Order order) => has_aggregate(order->value));
@@ -216,43 +334,319 @@ private final class Planner {
         }
     }
 
+    // Adds a table's columns to what's selected, as * does: with `once`,
+    // without those that USING says are the same as an earlier table's.
+    private function selectAll(Table table, Item[] items, bool once): void {
+        table->every = table->element == null || len(table->element->names) > 0;
+        foreach (table->columns() as field) {
+            if (!once || !table->isMerged([field->name])) {
+                items[] = new Item(Expr::Slot(this->slot(table, field)), field->name, false);
+            }
+        }
+    }
+
+    // Finds the tables in FROM, and the conditions that join them.
+    private function addTables(): void {
+        Plan plan = this->plan;
+        int files = 0;
+        foreach (this->select->from as index => from) {
+            Table table = new Table(this->sources[0]);
+            if (len(from->array) > 0) {
+                (Table owner, Field field) = this->resolve(from->array);
+                ?Shape shape = owner->shapeOf(field->path[(owner->element == null ? 0 : 1):]);
+                if (field->type != Type::Json && field->type != Type::Null || shape == null) {
+                    throw new QueryException("UNNEST needs an array in JSON, but " + field->name + " is "
+                        + a_type(field->type));
+                }
+                table = new Table(this->sources[owner->source]);
+                table->source = owner->source;
+                // An object stands for an array of one.
+                table->element = shape->element ?? (len(shape->names) > 0 ? shape->asElement() : new Shape([""]));
+                table->array = this->slot(owner, field);
+                table->alias = field->path[len(field->path) - 1];
+            } else {
+                table = new Table(this->sources[files]);
+                table->source = files;
+                table->alias = table_name(from->path);
+                files++;
+            }
+            if (from->alias != "") {
+                table->alias = from->alias;
+                table->named = true;
+            }
+            foreach (plan->tables as other) {
+                if (strtolower(other->alias) == strtolower(table->alias)) {
+                    if (table->named && other->named) {
+                        throw new QueryException("two tables in FROM are called " + table->alias);
+                    }
+                    if (!table->named) {
+                        // It can only be named with an alias.
+                        table->alias = "";
+                    } else {
+                        other->alias = "";
+                    }
+                }
+            }
+            table->left = from->left;
+            plan->tables[] = table;
+
+            Condition[] conditions = [];
+            foreach (from->using as name) {
+                // The earlier table's column first, so that it's the one the
+                // name means.
+                (Table owner, Field theirs) = this->resolveIn(plan->tables[:index], [name]);
+                ?Field ours = table->find([name]);
+                if (ours == null) {
+                    throw new UnknownColumnException(this->unknown(name, [table]));
+                }
+                Expr equal = Expr::Binary("=", Expr::Slot(this->slot(owner, theirs)),
+                    Expr::Slot(this->slot(table, ours)));
+                this->split(equal, "USING", conditions);
+                table->merged[] = name;
+            }
+            ?Expr on = from->on;
+            if (on != null) {
+                Expr bound = this->bind(on);
+                this->refuseAggregates(bound, "ON", "");
+                this->split(bound, "ON", conditions);
+            }
+            this->onConditions[] = from->left ? conditions : [];
+            if (!from->left) {
+                foreach (conditions as condition) {
+                    this->conditions[] = condition;
+                }
+            }
+        }
+    }
+
+    // Adds each of the conditions that AND joins.
+    private function split(Expr value, string clause, Condition[] conditions): void {
+        if (value instanceof Expr::Binary(op, left, right) && op == "and") {
+            this->split(left, clause, conditions);
+            this->split(right, clause, conditions);
+            return;
+        }
+        conditions[] = new Condition(value, this->tablesOf(value), clause);
+    }
+
+    // The tables an expression uses, as bits.
+    private function tablesOf(Expr value): int {
+        if (value instanceof Expr::Slot(index)) {
+            return this->bit(this->plan->owners[index]);
+        }
+        int[] tables = [0];
+        value->rebuild(function(Expr part): Expr {
+            tables[0] = tables[0] | this->tablesOf(part);
+            return part;
+        });
+        return tables[0];
+    }
+
+    private function bit(Table table): int {
+        foreach (this->plan->tables as index => other) {
+            if (other == table) {
+                return 1 << index;
+            }
+        }
+        return 0;
+    }
+
+    // Decides the order to join the tables in, and at which step each
+    // condition can be checked: as early as possible.
+    private function join(): void {
+        Plan plan = this->plan;
+        Table[] waiting = plan->tables[:];
+        bool ordered = array_any(waiting, fn(Table table) => table->left);
+        int first = 0;
+        if (!ordered) {
+            // The largest file is best read in parts, with the others kept in
+            // memory. For small ones, the order they're written in is what
+            // people expect of the results.
+            foreach (waiting as index => table) {
+                if (table->element == null) {
+                    int weight = this->sources[table->source]->weight();
+                    if (weight > Source::SMALL && weight > this->sources[waiting[first]->source]->weight()) {
+                        first = index;
+                    }
+                }
+            }
+        }
+        plan->first = waiting[first];
+        array_splice(waiting, first, 1, []);
+        int joined = this->bit(plan->first);
+        plan->where = this->conditionsFor(joined);
+        while (len(waiting) > 0) {
+            int next = ordered ? 0 : this->nextTable(waiting, joined);
+            Table table = waiting[next];
+            array_splice(waiting, next, 1, []);
+            plan->steps[] = this->step(table, joined);
+            joined = joined | this->bit(table);
+        }
+    }
+
+    // A table that a condition ties to the ones already joined, if there is
+    // one, as joining others makes every combination of rows.
+    private function nextTable(Table[] waiting, int joined): int {
+        int fallback = -1;
+        foreach (waiting as index => table) {
+            if (table->element != null) {
+                if ((this->bit(plan_owner(this->plan, table)) & joined) != 0) {
+                    return index;
+                }
+                continue;
+            }
+            if (fallback < 0) {
+                fallback = index;
+            }
+            foreach (this->conditions as condition) {
+                if (!condition->used && this->sides(condition, this->bit(table), joined) != 0) {
+                    return index;
+                }
+            }
+        }
+        return fallback;
+    }
+
+    // Whether a condition says that something of `table` equals something of
+    // the tables in `joined`: 1 if the table's is on the left, 2 if it's on
+    // the right, or else 0.
+    private function sides(Condition condition, int table, int joined): int {
+        if (condition->value instanceof Expr::Binary(op, left, right) && op == "=") {
+            int a = this->tablesOf(left);
+            int b = this->tablesOf(right);
+            if (a == table && b != 0 && (b & ~joined) == 0) {
+                return 1;
+            }
+            if (b == table && a != 0 && (a & ~joined) == 0) {
+                return 2;
+            }
+        }
+        return 0;
+    }
+
+    private function step(Table table, int joined): Step {
+        Step step = new Step(table);
+        int bit = this->bit(table);
+        Condition[] on = table->left ? this->onConditions[bit_index(bit)] : this->conditions;
+        if (table->element == null) {
+            foreach (on as condition) {
+                int side = condition->used ? 0 : this->sides(condition, bit, joined);
+                if (side != 0 && condition->value instanceof Expr::Binary(_, left, right)) {
+                    condition->used = true;
+                    Node a = this->compile(left);
+                    Node b = this->compile(right);
+                    Type type = comparable(a, b, condition->clause == "USING" ? "USING" : "=");
+                    step->keys[] = convert(side == 1 ? a : b, type);
+                    step->probes[] = convert(side == 1 ? b : a, type);
+                }
+            }
+            step->before = this->all(on, fn(Condition condition) => condition->tables == bit);
+        }
+        if (table->left) {
+            step->matches = this->all(on, fn(Condition condition) => true);
+        }
+        step->after = this->conditionsFor(joined | bit);
+        return step;
+    }
+
+    // The conditions that can be checked once some tables are joined.
+    private function conditionsFor(int joined): ?Node {
+        return this->all(this->conditions, fn(Condition condition) => (condition->tables & ~joined) == 0);
+    }
+
+    // The conditions that are wanted and haven't been used, as one.
+    private function all(Condition[] conditions, function(Condition): bool wanted): ?Node {
+        ?Node all = null;
+        foreach (conditions as condition) {
+            if (!condition->used && wanted(condition)) {
+                condition->used = true;
+                Node node = this->condition(condition->value, condition->clause);
+                all = all == null ? node : new LogicNode(true, all, node);
+            }
+        }
+        return all;
+    }
+
     // Finds the columns that names mean.
     private function bind(Expr value): Expr {
         if (value instanceof Expr::Name(parts)) {
-            ?Field field = null;
-            if (this->isAlias(parts)) {
-                field = this->source->find(parts[1:]);
-            }
-            if (field == null) {
-                field = this->source->find(parts);
-            }
-            if (field == null) {
-                throw new UnknownColumnException(this->unknown(implode(parts, ".")));
-            }
-            return Expr::Slot(this->slot(field));
+            (Table table, Field field) = this->resolve(parts);
+            return Expr::Slot(this->slot(table, field));
         }
         return value->rebuild(fn(Expr part) => this->bind(part));
     }
 
-    // users.name is headed name, where users is the file's alias.
+    private function resolve(string[] parts): (Table, Field) {
+        return this->resolveIn(this->plan->tables, parts);
+    }
+
+    // The column that a name means, and whose it is.
+    private function resolveIn(Table[] tables, string[] parts): (Table, Field) {
+        // users.name, for a table that was given that name.
+        foreach (tables as table) {
+            ?Field field = table->named ? qualified(table, parts) : null;
+            if (field != null) {
+                return (table, field);
+            }
+        }
+        Table[] found = [];
+        Field[] fields = [];
+        foreach (tables as table) {
+            ?Field field = table->isMerged(parts) ? null : table->find(parts);
+            if (field != null) {
+                found[] = table;
+                fields[] = field;
+            }
+        }
+        if (len(found) > 1) {
+            string[] choices = array_map(array_filter(found, fn(Table table) => table->alias != ""),
+                fn(Table table) => table->alias + "." + implode(parts, "."));
+            throw new QueryException("more than one table has a column '" + implode(parts, ".") + "'"
+                + (len(choices) > 1 ? ": say which, as in "
+                    + implode(choices, " or "): "; give each an alias to say which"));
+        }
+        if (len(found) == 1) {
+            return (found[0], fields[0]);
+        }
+        // users.name, for users.csv, or just item, for an array's elements.
+        foreach (tables as table) {
+            ?Field field = qualified(table, parts);
+            if (field != null) {
+                return (table, field);
+            }
+        }
+        // Say more about a table that was named.
+        Table[] named = array_filter(tables, fn(Table table) => len(parts) > 1
+            && strtolower(table->alias) == strtolower(parts[0]));
+        throw new UnknownColumnException(len(named) == 1 ? this->unknown(implode(parts[1 :], "."), named)
+            : this->unknown(implode(parts, "."), tables));
+    }
+
+    // users.name is headed name.
     private function heading(Item item): string {
-        if (!item->named && item->value instanceof Expr::Name(parts)) {
-            if (this->isAlias(parts) && this->source->find(parts[1:]) != null) {
+        if (!item->named && item->value instanceof Expr::Name(parts) && len(parts) > 1) {
+            (Table table, Field field) = this->resolve(parts);
+            if (qualified(table, parts) != null && (table->named || table->find(parts) == null)) {
                 return implode(parts[1:], ".");
             }
         }
         return item->name;
     }
 
-    private function isAlias(string[] parts): bool {
-        return len(parts) > 1 && this->select->alias != "" && strtolower(parts[0]) == strtolower(this->select->alias);
-    }
-
-    private function unknown(string name): string {
-        string[] names = array_map(this->source->columns(), fn(Field field) => field->name);
-        string more = len(names) > 20 ? ", ..." : "";
-        return this->source->name + " has no column '" + name + "'; "
-            + (len(names) == 0 ? "it has no columns" : "its columns are: " + implode(names[:20], ", ") + more);
+    private function unknown(string name, Table[] tables): string {
+        string[] lists = [];
+        foreach (tables as table) {
+            string[] names = array_map(table->columns(), fn(Field field) => field->name);
+            string more = len(names) > 20 ? ", ..." : "";
+            lists[] = (len(tables) == 1 ? "" : (table->alias == "" ? "one" : table->alias) + " has: ")
+                + (len(names) == 0 ? "none" : implode(names[:20], ", ") + more);
+        }
+        if (len(tables) == 1) {
+            return (tables[0]->element == null ? this->sources[tables[0]->source]->name : tables[0]->alias)
+                + " has no column '" + name + "'; "
+                + (lists[0] == "none" ? "it has no columns" : "its columns are: " + lists[0]);
+        }
+        return "no table has a column '" + name + "'; " + implode(lists, "; ");
     }
 
     // As bind, but the value may also be the alias of something that's
@@ -260,7 +654,7 @@ private final class Planner {
     private function bindOutput(Expr value, Item[] items, string clause): Expr {
         if (value instanceof Expr::Name(parts) && len(parts) == 1) {
             // GROUP BY prefers a column to an alias, as SQL has it.
-            if (clause != "GROUP BY" || this->source->find(parts) == null) {
+            if (clause != "GROUP BY" || !array_any(this->plan->tables, fn(Table table) => table->find(parts) != null)) {
                 foreach (items as item) {
                     if (item->named && strtolower(item->name) == strtolower(parts[0])) {
                         return item->value;
@@ -277,15 +671,19 @@ private final class Planner {
         return this->bind(value);
     }
 
-    // The position of a column among those to read.
-    private function slot(Field field): int {
-        foreach (this->plan->fields as index => known) {
-            if (known->path == field->path && known->position == field->position) {
+    // The slot of a table's column.
+    private function slot(Table table, Field field): int {
+        Plan plan = this->plan;
+        foreach (plan->fields as index => known) {
+            if (plan->owners[index] == table && known->path == field->path && known->position == field->position) {
                 return index;
             }
         }
-        this->plan->fields[] = field;
-        return len(this->plan->fields) - 1;
+        field->slot = len(plan->fields);
+        plan->fields[] = field;
+        plan->owners[] = table;
+        table->fields[] = field;
+        return field->slot;
     }
 
     private function condition(Expr value, string clause): Node {
@@ -454,6 +852,41 @@ private final class Planner {
                 throw new QueryException("there's no function " + title);
         }
     }
+}
+
+// The table with the array that UNNEST takes apart.
+private function plan_owner(Plan plan, Table table): Table {
+    return plan->owners[table->array];
+}
+
+private function bit_index(int bit): int {
+    int index = 0;
+    while (1 << index != bit) {
+        index++;
+    }
+    return index;
+}
+
+// The column that users.name means in a table called users, or that item
+// means for UNNEST(...) item.
+private function qualified(Table table, string[] parts): ?Field {
+    if (table->alias == "" || strtolower(parts[0]) != strtolower(table->alias)) {
+        return null;
+    }
+    if (len(parts) == 1) {
+        return table->element == null ? null : table->whole();
+    }
+    return table->find(parts[1:]);
+}
+
+// What to call a file's table without an alias: users for data/users.csv,
+// and books for library.json:books.
+private function table_name(string path): string {
+    string[] parts = explode(split_path(path)[1], ".");
+    if (parts[len(parts) - 1] != "") {
+        return parts[len(parts) - 1];
+    }
+    return explode(basename(path), ".")[0];
 }
 
 private function misplaced_star(): Node {

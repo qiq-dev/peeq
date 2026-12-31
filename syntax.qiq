@@ -22,6 +22,8 @@ enum Expr {
     case Call(string name, Expr[] arguments, bool distinct);
     // The * of count(*).
     case Star;
+    // All of one table's columns: users.*
+    case AllOf(string table);
     case When(Expr[] conditions, Expr[] results, ?Expr otherwise);
     case Cast(Expr operand, Type type);
     case OneOf(Expr operand, Expr[] values);
@@ -56,11 +58,24 @@ class Order {
     function __construct(public Expr value, public bool descending, public bool nullsFirst) {}
 }
 
+// Something in FROM: a file, or an array in each row of an earlier one.
+class From {
+    // The file, or "" for UNNEST.
+    public string path = "";
+    // The column UNNEST takes apart.
+    public string[] array = [];
+    public string alias = "";
+    // Whether it's a LEFT JOIN, which keeps rows that match nothing.
+    public bool left = false;
+    public ?Expr on = null;
+    // The columns of JOIN ... USING.
+    public string[] using = [];
+}
+
 class Select {
     public bool distinct = false;
     public Item[] items = [];
-    public string path = "";
-    public string alias = "";
+    public From[] from = [];
     public ?Expr where = null;
     public Expr[] groupBy = [];
     public ?Expr having = null;

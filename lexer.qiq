@@ -43,6 +43,9 @@ class Token {
 final class Lexer {
     private string[] characters;
     private int at = 0;
+    // Whether this is in the FROM clause, and how many brackets it's inside.
+    private bool inFrom = false;
+    private int depth = 0;
 
     function __construct(private string source) {
         this->characters = str_split(source);
@@ -53,17 +56,44 @@ final class Lexer {
         while (true) {
             this->skipSpace();
             int start = this->at;
-            if (len(tokens) > 0 && tokens[len(tokens) - 1]->isWord("from")
-                && !in_array(["", "'", "\"", "`", "("], this->peek())) {
+            if (len(tokens) > 0 && this->expectsFile(tokens[len(tokens) - 1])) {
                 tokens[] = this->path(start);
                 continue;
             }
             Token token = this->next(start);
             tokens[] = token;
+            if (token->isWord("from")) {
+                this->inFrom = true;
+            } else if (token->isWord("where") || token->isWord("group") || token->isWord("order")) {
+                this->inFrom = false;
+            } else if (token->isSymbol("(")) {
+                this->depth++;
+            } else if (token->isSymbol(")")) {
+                this->depth--;
+            }
             if (token->kind == TokenKind::End) {
                 return tokens;
             }
         }
+    }
+
+    // Whether a file can come after a token, and what's next isn't in quotes
+    // or UNNEST(...).
+    private function expectsFile(Token before): bool {
+        if (!this->inFrom
+            || !(before->isWord("from") || before->isWord("join") || (before->isSymbol(",") && this->depth == 0))
+            || in_array(["", "'", "\"", "`", "("], this->peek())) {
+            return false;
+        }
+        int at = this->at;
+        while (is_name_character(this->characters[at] ?? "")) {
+            at++;
+        }
+        string word = strtolower(implode(this->characters[this->at:at], ""));
+        while (ctype_space(this->characters[at] ?? "")) {
+            at++;
+        }
+        return word != "unnest" || (this->characters[at] ?? "") != "(";
     }
 
     // The character `ahead` of this one, or "" past the end.
@@ -86,7 +116,7 @@ final class Lexer {
     }
 
     private function path(int start): Token {
-        while (this->peek() != "" && !ctype_space(this->peek()) && this->peek() != ";") {
+        while (this->peek() != "" && !ctype_space(this->peek()) && this->peek() != ";" && this->peek() != ",") {
             this->at++;
         }
         return this->token(TokenKind::Path, start);

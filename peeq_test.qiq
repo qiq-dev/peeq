@@ -151,6 +151,109 @@ function test_arrays_inside_json(Test t): void {
     t->equal(on_part(large, ":y", "select id from @"), `[{"id":-5}]`);
 }
 
+// Runs a query on several files, called @1, @2, and so on in it, and returns
+// its rows as JSON.
+function on_files(string[] texts, string sql, int jobs = 1): string {
+    string[] paths = [];
+    try {
+        foreach (texts as index => text) {
+            string path = temp_file("peeq-test-");
+            paths[] = path;
+            file_put_contents(path, text);
+            sql = str_replace(sql, "@" + to_string(index + 1), "'" + path + "'");
+        }
+        return new Query(sql)->jobs(jobs)->run()->toJson();
+    } finally {
+        foreach (paths as path) {
+            unlink(path);
+        }
+    }
+}
+
+function test_joins(Test t): void {
+    string people = "id,name,boss\n1,Ada,\n2,Lin,1\n3,Zoë,1\n4,Bo,2\n";
+    string orders = `[{"person":2,"total":5},{"person":2,"total":7.5},{"person":3,"total":1},{"person":9,"total":4},{"person":null,"total":0}]`;
+    t->equal(on_files([people, orders], "select p.name, total from @1 p join @2 o on o.person = p.id"),
+        `[{"name":"Lin","total":5},{"name":"Lin","total":7.5},{"name":"Zoë","total":1}]`);
+    // A LEFT JOIN's own conditions decide what matches; WHERE comes after.
+    t->equal(on_files([people, orders], "select name, total from @1 left join @2 on person = id and total > 5"),
+        `[{"name":"Ada","total":null},{"name":"Lin","total":7.5},{"name":"Zoë","total":null},{"name":"Bo","total":null}]`);
+    t->equal(on_files([people, orders], "select name from @1 left join @2 on person = id where total is null"),
+        `[{"name":"Ada"},{"name":"Bo"}]`);
+    t->equal(on_files([people, orders], "select name, total from @1 p left join @2 on person = id and p.boss = total"),
+        `[{"name":"Ada","total":null},{"name":"Lin","total":null},{"name":"Zoë","total":1},{"name":"Bo","total":null}]`);
+    t->equal(on_files([people, people], "select e.name, b.name boss from @1 e join @2 b on e.boss = b.id order by 1"),
+        `[{"name":"Bo","boss":"Lin"},{"name":"Lin","boss":"Ada"},{"name":"Zoë","boss":"Ada"}]`);
+    t->equal(on_files([people, people], "select count(*) n from @1 a, @2 b where a.id < b.id"), `[{"n":6}]`);
+    t->equal(on_files([people, "id,city\n1,Rome\n", "city,country\nRome,Italy\n"],
+        "select * from @1 left join @2 using (id) left join @3 using (city) limit 2"),
+        `[{"id":1,"name":"Ada","boss":null,"city":"Rome","country":"Italy"},{"id":2,"name":"Lin","boss":1,"city":null,"country":null}]`);
+    t->equal(on_files([people, "id,x\n"], "select b.*, a.id from @1 a left join @2 b on a.id = b.id limit 1"),
+        `[{"id":null,"x":null,"id_2":1}]`);
+    contains(t, error_of(fn() => on_files([people, people], "select id from @1 a join @2 b on a.id = b.boss")),
+        "more than one table has a column 'id': say which, as in a.id or b.id");
+    contains(t, error_of(fn() => on_files([people, people], "select x from @1 a, @2 b")),
+        "no table has a column 'x'; a has: id,");
+    contains(t, error_of(fn() => on_files([people, people], "select 1 from @1 a, @2 a")),
+        "two tables in FROM are called a");
+    contains(t, error_of(fn() => on_files([people, people], "select 1 from @1 a full join @2 b on 1 = 1")),
+        "FULL JOIN isn't supported yet");
+    contains(t, error_of(fn() => on_files([people, "a,b\n1\n"], "select 1 from @1, @2")), "line 2: it has 1 field(s)");
+}
+
+function test_unnest(Test t): void {
+    string books = `{"books":[
+  {"id":1,"chapters":[{"n":1,"title":"a","tags":["x","y"]},{"n":2,"title":"b","tags":[]}]},
+  {"id":2,"chapters":{"n":1,"title":"c"}},
+  {"id":3,"chapters":[]},
+  {"id":4}]}`;
+    t->equal(on_part(books, ":books", "select b.id, c.title from @ b, unnest(b.chapters) c where c.n = 1"),
+        `[{"id":1,"title":"a"},{"id":2,"title":"c"}]`);
+    t->equal(on_part(books, ":books",
+        "select id, c.n, tag from @ b left join unnest(chapters) c left join unnest(c.tags) tag"),
+        `[{"id":1,"n":1,"tag":"x"},{"id":1,"n":1,"tag":"y"},{"id":1,"n":2,"tag":null},{"id":2,"n":1,"tag":null},{"id":3,"n":null,"tag":null},{"id":4,"n":null,"tag":null}]`);
+    t->equal(on_part(books, ":books", "select chapters.* from @, unnest(chapters) limit 1"),
+        `[{"n":1,"title":"a","tags":["x","y"]}]`);
+    t->equal(on_part(books, ":books", "select id, count(*) n from @, unnest(chapters) group by id"),
+        `[{"id":1,"n":2},{"id":2,"n":1}]`);
+    t->equal(on("{\"a\":[1,2.5,null]}\n{\"a\":[[7]]}", "select x from @, unnest(a) x"),
+        `[{"x":"1"},{"x":"2.5"},{"x":null},{"x":"[7]"}]`);
+    t->equal(on_files([books, "chapter,note\na,first\nc,third\n"],
+        "select b.id, note from @1 f, unnest(f.books) b, unnest(b.chapters) c"
+        + " left join @2 n on n.chapter = c.title"),
+        `[{"id":1,"note":"first"},{"id":1,"note":null},{"id":2,"note":"third"}]`);
+    contains(t, error_of(fn() => on("a\nx\n", "select 1 from @, unnest(a) b")),
+        "UNNEST needs an array in JSON, but a is text");
+}
+
+// Joins where the files are large, or have values that change their columns'
+// types, or new keys, after the part that's looked at first.
+function test_large_joins(Test t): void {
+    string[] events = ["person,n,note"];
+    string[] json = [];
+    for (int i = 0; i < 200000; i++) {
+        events[] = f"{i % 1000},{i},\"a note that\ntakes up room\"";
+        json[] = "{\"id\":" + to_string(i) + ",\"list\":["
+            + (i == 199999 ? "{\"v\":0.5,\"late\":true}" : "{\"v\":" + to_string(i % 7) + "}")
+            + "],\"room\":\"some text\"}";
+    }
+    string[] people = ["id,name,score"];
+    for (int i = 0; i < 40000; i++) {
+        people[] = f"{i},person {i},{i == 39999 ? "none" : to_string(i % 10)}";
+    }
+    foreach ([1, 3] as jobs) {
+        t->equal(on_files([implode(people, "\n"), implode(events, "\n")],
+            "select count(*) n, max(e.n) m, count(distinct p.name) d, min(p.score) s from @1 p join @2 e on e.person = p.id",
+            jobs),
+            `[{"n":200000,"m":199999,"d":1000,"s":"0"}]`);
+        t->equal(on_files([implode(people, "\n"), implode(events, "\n")],
+            "select count(*) n, count(e.n) m from @1 p left join @2 e on e.person = p.id and e.n < 500", jobs),
+            `[{"n":40000,"m":500}]`);
+        t->equal(on(implode(json, "\n"), "select id, x.* from @, unnest(list) x where id > 199997", jobs),
+            `[{"id":199998,"v":1,"late":null},{"id":199999,"v":0.5,"late":true}]`);
+    }
+}
+
 // A file large enough to be read by several processes, whose types and keys
 // change after the part that's looked at first.
 function test_large_files(Test t): void {
@@ -188,7 +291,7 @@ function test_mistakes(Test t): void {
         "can't be inside WHERE; use HAVING");
     t->equal(error_of(fn() => on(users(), "select * from @ where")),
         "expected a value after 'where', not the end of the query");
-    contains(t, error_of(fn() => on(users(), "select a from @ join b.csv")), "joins aren't supported yet");
+    contains(t, error_of(fn() => on(users(), "select a from @ join b.csv")), "expected ON or USING");
     contains(t, error_of(fn() => on("a,b\n1,2\n1\n", "select a from @")),
         "line 3: it has 1 field(s), but the header has 2");
     contains(t, error_of(fn() => on("a\n\"x\n", "select a from @")), "line 2: a \" is never closed");

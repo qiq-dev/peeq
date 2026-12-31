@@ -152,6 +152,16 @@ final class Column {
         return picked;
     }
 
+    // As pick, with null for the rows that are -1.
+    function pickOrNull(int[] rows): Column {
+        Column picked = new Column(this->type);
+        Column none = Column::allNull(this->type);
+        foreach (rows as row) {
+            picked->append(row < 0 ? none : this, row < 0 ? 0 : row);
+        }
+        return picked;
+    }
+
     // The value as text, as CSV and tables show it; "" for null.
     function text(int row): string {
         int at = this->constant ? 0 : row;

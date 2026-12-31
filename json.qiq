@@ -11,6 +11,8 @@ private final class Keys {
     public byte[][] names = [];
     public Keys[] inside = [];
     public int field = -1;
+    // Whether a key that isn't one of these throws NewKeyException.
+    public bool every = false;
     // Where the next key is likely to be, as objects tend to have the same
     // keys in the same order.
     private int next = 0;
@@ -57,9 +59,9 @@ private final class Keys {
 final class JsonReader extends Reader {
     private Keys keys;
 
-    // With `every`, a key that isn't one of the fields throws
-    // NewKeyException.
-    function __construct(Window window, Field[] fields, int end, private bool every) {
+    // A key that isn't one of the fields throws NewKeyException if it's in
+    // the object that the keys in `every` lead to: [] is the record itself.
+    function __construct(Window window, Field[] fields, int end, ?(string[]) every) {
         parent::__construct(window, fields, end);
         this->keys = new Keys();
         foreach (fields as index => field) {
@@ -68,6 +70,13 @@ final class JsonReader extends Reader {
                 keys = keys->add(name);
             }
             keys->field = index;
+        }
+        if (every != null) {
+            Keys keys = this->keys;
+            foreach (every as name) {
+                keys = keys->add(name);
+            }
+            keys->every = true;
         }
     }
 
@@ -83,10 +92,10 @@ final class JsonReader extends Reader {
         if (data[at] != 123) {
             this->fail("expected an object, such as {\"name\": \"value\"}");
         }
-        return this->object(data, at, row, this->keys, this->every);
+        return this->object(data, at, row, this->keys);
     }
 
-    private function object(byte[] data, int from, int row, Keys keys, bool every): int {
+    private function object(byte[] data, int from, int row, Keys keys): int {
         int size = len(data);
         int at = skip_space(data, from + 1);
         if (at < size && data[at] == 125) {
@@ -104,7 +113,7 @@ final class JsonReader extends Reader {
                 return -1;
             }
             ?Keys inside = keys->find(data, at + 1, close);
-            if (inside == null && every) {
+            if (inside == null && keys->every) {
                 if (has_escape(data, at + 1, close)) {
                     byte[] name = string_to_bytes(this->string(data, at, close + 1));
                     inside = keys->find(name, 0, len(name));
@@ -129,8 +138,8 @@ final class JsonReader extends Reader {
                 if (inside->field >= 0) {
                     this->store(inside->field, row, data, at, end);
                 }
-                if (len(inside->names) > 0 && data[at] == 123) {
-                    this->object(data, at, row, inside, false);
+                if ((len(inside->names) > 0 || inside->every) && data[at] == 123) {
+                    this->object(data, at, row, inside);
                 }
             }
             at = skip_space(data, end);
@@ -339,8 +348,9 @@ final class Shape {
     public Type type = Type::Null;
     public string[] names = [];
     public Shape[] inside = [];
-    // Whether there's an array of objects here.
-    public bool rows = false;
+    // What the elements of the arrays here are like, or null if there are no
+    // arrays. Its path is as unnest_elements makes it.
+    public ?Shape element = null;
 
     function __construct(public string[] path) {}
 
@@ -349,7 +359,7 @@ final class Shape {
     function arrays(): string[] {
         string[] found = [];
         foreach (this->inside as shape) {
-            if (shape->rows) {
+            if (len(shape->element?->names ?? []) > 0) {
                 found[] = implode(shape->path, ".");
             }
             foreach (shape->arrays() as path) {
@@ -357,6 +367,24 @@ final class Shape {
             }
         }
         return found;
+    }
+
+    // An object as the element of an array of one.
+    function asElement(): Shape {
+        return this->movedTo([""]);
+    }
+
+    private function movedTo(string[] path): Shape {
+        Shape shape = new Shape(path);
+        shape->type = this->type;
+        shape->element = this->element;
+        shape->names = this->names;
+        foreach (this->names as index => name) {
+            string[] next = path[:];
+            next[] = name;
+            shape->inside[] = this->inside[index]->movedTo(next);
+        }
+        return shape;
     }
 
     // The values at a key of this one, or null if there are none.
@@ -398,8 +426,8 @@ final class Shape {
             shape->type = common_type(shape->type, json_type(data, at, next));
             if (data[at] == 123) {
                 shape->learn(data, at);
-            } else if (data[at] == 91 && data[skip_space(data, at + 1)] == 123) {
-                shape->rows = true;
+            } else if (data[at] == 91) {
+                shape->learnElements(data, at, next);
             }
             at = skip_space(data, next);
             if (at < end && data[at] == 44) {
@@ -407,6 +435,29 @@ final class Shape {
             }
         }
         return end;
+    }
+
+    // Learns from the array at data[from:to].
+    private function learnElements(byte[] data, int from, int to): void {
+        Shape element = this->element ?? new Shape([""]);
+        this->element = element;
+        int at = skip_space(data, from + 1);
+        while (at < to - 1) {
+            int next = value_end(data, at);
+            if (next <= at) {
+                return;
+            }
+            element->type = common_type(element->type, json_type(data, at, next));
+            if (data[at] == 123) {
+                element->learn(data, at);
+            } else if (data[at] == 91) {
+                element->learnElements(data, at, next);
+            }
+            at = skip_space(data, next);
+            if (at < to && data[at] == 44) {
+                at = skip_space(data, at + 1);
+            }
+        }
     }
 
     private function at(string name, int likely): Shape {
@@ -608,4 +659,34 @@ final class JsonFinder {
             this->at++;
         }
     }
+}
+
+// Takes apart a row's array for UNNEST: adds each element to `records` as
+// {"": element}, so that whatever it is, a JsonReader can read it as a
+// record. Returns how many there are. Something that isn't an array counts as
+// an array of one.
+function unnest_elements(string array, byte[] records): int {
+    byte[] data = string_to_bytes(array);
+    // So that a number is seen to end.
+    data[] = 10;
+    int size = len(data) - 1;
+    bool one = size == 0 || data[0] != 91;
+    int at = one ? 0 : skip_space(data, 1);
+    int end = one ? size : size - 1;
+    int count = 0;
+    while (at < end) {
+        int next = value_end(data, at);
+        if (next <= at) {
+            throw new RecordException("UNNEST found an array that isn't valid JSON", 0);
+        }
+        array_push(records, 123, 34, 34, 58);
+        array_splice(records, len(records), 0, data[at:next]);
+        array_push(records, 125, 10);
+        count++;
+        at = skip_space(data, next);
+        if (at < end && data[at] == 44) {
+            at = skip_space(data, at + 1);
+        }
+    }
+    return count;
 }

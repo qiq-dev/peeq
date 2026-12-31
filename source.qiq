@@ -49,7 +49,7 @@ final class Source {
     private bool gzip = false;
     private byte delimiter = 44;
     private int size = 0;
-    private int start = 0;
+    public int start = 0;
     // The columns of a CSV file.
     private Field[] csvFields = [];
     private Shape shape;
@@ -230,6 +230,22 @@ final class Source {
         }, start);
     }
 
+    // Roughly how much there is to read.
+    function weight(): int {
+        // A gzipped file holds several times its size.
+        return this->gzip ? filesize(this->path) * 8 : this->size - this->start;
+    }
+
+    // What the values are like where some keys lead, or null if there's
+    // nothing there or it isn't JSON.
+    function shapeOf(string[] path): ?Shape {
+        ?Shape shape = this->json ? this->shape : null;
+        foreach (path as part) {
+            shape = shape?->find(part);
+        }
+        return shape;
+    }
+
     // The columns SELECT * selects.
     function columns(): Field[] {
         if (!this->json) {
@@ -309,11 +325,11 @@ final class Source {
     }
 
     // Reads a piece's records. With `every`, a JSON key that isn't one of
-    // the fields is an error.
+    // the fields throws NewKeyException.
     function reader(Piece piece, Field[] fields, bool every): Reader {
         Window window = piece->search ? this->findStart(piece->start) : this->window(piece->start);
         if (this->json) {
-            return new JsonReader(window, fields, piece->end, every);
+            return new JsonReader(window, fields, piece->end, every ? [] : null);
         }
         return new CsvReader(window, fields, piece->end, this->delimiter, len(this->csvFields));
     }
@@ -356,6 +372,29 @@ final class Source {
             }
         }
         return f"{this->name}, line {line}: {message}";
+    }
+}
+
+// Opens a query's files.
+function open_sources(string[] paths, ReadOptions options): Source[] {
+    Source[] sources = [];
+    try {
+        foreach (paths as index => path) {
+            if (path == "-" && in_array(paths[:index], "-")) {
+                throw new QueryException("standard input can only be read once");
+            }
+            sources[] = new Source(path, path, options);
+        }
+    } catch (Exception e) {
+        close_sources(sources);
+        throw e;
+    }
+    return sources;
+}
+
+function close_sources(Source[] sources): void {
+    foreach (sources as source) {
+        source->close();
     }
 }
 
