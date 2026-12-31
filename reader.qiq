@@ -23,6 +23,13 @@ private class MisfitException extends RuntimeException {
 // Thrown when SELECT * meets a JSON key that wasn't known about.
 private class NewKeyException extends RuntimeException {}
 
+// Part of a file: the records that start in [start, end). When `search` is
+// set, `start` may be in the middle of a record, and the first one after it
+// has to be found.
+class Piece {
+    function __construct(public int start, public int end, public bool search) {}
+}
+
 // Reads some of a file's rows, a batch at a time.
 abstract class BatchReader {
     // Where the next record is, once it has been looked for. When `next`

@@ -1,0 +1,73 @@
+// The conditions on one file's rows, for readers that can use them to read
+// less.
+import Column, Type, Batch from "./column";
+import Node, Range from "./nodes";
+import Field from "./reader";
+
+final class Filter {
+    // `slots` are the columns that the condition uses, out of `width`.
+    function __construct(private Node where, private int[] slots, private int width) {}
+
+    function uses(Field field): bool {
+        return in_array(this->slots, field->slot);
+    }
+
+    // Whether the condition may be true for some row, going by the lowest
+    // and highest values of each field, as far as they're known.
+    function mayHold(Field[] fields, ?Range[] ranges): bool {
+        ?Range[] slots = array_repeat(null, this->width);
+        foreach (fields as index => field) {
+            slots[field->slot] = ranges[index];
+        }
+        return this->where->mayHold(slots);
+    }
+
+    // The rows for which it's true. Only the columns it uses are needed.
+    function rows(Field[] fields, Column[] columns, int size): int[] {
+        return true_rows(this->where, spread(new Batch(columns, size), fields, this->width));
+    }
+}
+
+// Puts a table's columns where the query's expressions look for them. The
+// other tables' are null.
+function spread(Batch batch, Field[] fields, int width): Batch {
+    Column[] columns = array_repeat(Column::allNull(Type::Null), width);
+    foreach (fields as index => field) {
+        columns[field->slot] = batch->columns[index];
+    }
+    return new Batch(columns, batch->size);
+}
+
+// The rows for which a condition is true.
+private function keep(Batch batch, Node condition): Batch {
+    int[] rows = true_rows(condition, batch);
+    return len(rows) == batch->size ? batch : batch->pick(rows);
+}
+
+private function true_rows(Node condition, Batch batch): int[] {
+    Column holds = condition->eval(batch);
+    int[] rows = [];
+    if (holds->constant) {
+        if (holds->ints[0] == 1 && !holds->isNull(0)) {
+            for (int row = 0; row < batch->size; row++) {
+                rows[] = row;
+            }
+        }
+        return rows;
+    }
+    int[] values = holds->ints;
+    if (len(holds->nulls) == 0) {
+        for (int row = 0; row < batch->size; row++) {
+            if (values[row] == 1) {
+                rows[] = row;
+            }
+        }
+    } else {
+        for (int row = 0; row < batch->size; row++) {
+            if (values[row] == 1 && !holds->nulls[row]) {
+                rows[] = row;
+            }
+        }
+    }
+    return rows;
+}

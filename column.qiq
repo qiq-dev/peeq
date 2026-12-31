@@ -197,6 +197,10 @@ function double_text(double value): string {
 
 // Some rows: each column has (at least) `size` values.
 final class Batch {
+    // Whether only the rows that the file's own conditions hold for are
+    // left.
+    public bool checked = false;
+
     function __construct(public Column[] columns, public int size) {}
 
     function pick(int[] rows): Batch {

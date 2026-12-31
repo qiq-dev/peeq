@@ -81,6 +81,50 @@ final class Values {
         }
     }
 
+    // A value on its own, as the statistics have it, or null if what's shown
+    // for the values between two of them may not lie between theirs.
+    function bound(Node node, byte[] data): ?Column {
+        bool sure = false;
+        switch (node->kind) {
+            case Kind::Group, Kind::Json, Kind::Unknown, Kind::Bytes:
+                sure = false;
+            default:
+                sure = node->storage != 3;
+        }
+        if (!sure || (node->kind == Kind::Text && in_array(data, 0))) {
+            return null;
+        }
+        Column value = new Column(node->kind->type());
+        try {
+            if (node->kind == Kind::Text) {
+                value = Column::sized(Type::Text, 1);
+                value->texts[0] = bytes_to_string(data);
+            } else if (node->storage == 6) {
+                Spans spans = new Spans(data, 1);
+                spans->to[0] = len(data);
+                value = this->fromSpans(node, spans);
+            } else {
+                value = this->decode(node, data, 0, 1, 0);
+            }
+        } catch (LogicException e) {
+            return null;
+        } catch (QueryException e) {
+            return null;
+        } catch (InvalidUtf8Exception e) {
+            return null;
+        }
+        value->constant = true;
+        if (value->isNull(0)) {
+            return null;
+        }
+        if (node->kind == Kind::Date || node->kind == Kind::Timestamp) {
+            // As text, only years of four digits are in order.
+            string text = value->texts[0];
+            return str_starts_with(text, "-") || text[4:5] != "-" ? null : value;
+        }
+        return value;
+    }
+
     private function fromInts(Node node, int[] numbers): Column {
         int count = len(numbers);
         switch (node->kind) {

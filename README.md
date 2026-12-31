@@ -191,10 +191,10 @@ On a Parquet file with the same 5 million rows (51 MB, written by pyarrow with S
 | --- | ---: | ---: |
 | Count the rows | 0.004 s | 0.010 s |
 | Group them into 8 groups | 0.10 s | 0.07 s |
-| Find one row, with all its columns | 0.22 s | 0.08 s |
+| Find one row, with all its columns | 0.12 s | 0.10 s |
 | Group them into 200,000 groups | 0.71 s | 0.21 s |
 
-DuckDB skips the parts of a Parquet file that can't match a `WHERE`, which peeq doesn't do yet.
+`WHERE` makes Parquet files quicker to read. Groups of rows are skipped if the file's own statistics show that none can match, which works best when the file is sorted by the column. The columns that `WHERE` doesn't use are only read where some row does match.
 
 A large file is shared among processes, except for a gzipped one, or a JSON array that doesn't start each object on a new line.
 

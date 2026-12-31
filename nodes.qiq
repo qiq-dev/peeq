@@ -4,8 +4,39 @@ import Column, Type, Batch, double_text from "./column";
 import RegexMatch, preg_test, preg_quote from "std/regex";
 import floor, ceil, round, is_finite, add_exact, sub_exact, mul_exact, abs from "std/math";
 
+// The lowest and highest of some values, each as a constant.
+final class Range {
+    // `none` is for when they're all null.
+    function __construct(public Column low, public Column high, public bool none = false) {}
+}
+
+// How two constants of the same type compare: below 0 if `a` is less.
+private function order_of(Column a, Column b): int {
+    if (a->type == Type::Double) {
+        double x = a->doubles[0];
+        double y = b->doubles[0];
+        return x < y ? -1 : x == y ? 0 : 1;
+    }
+    if (a->type->isText()) {
+        return strcmp(a->texts[0], b->texts[0]);
+    }
+    return a->ints[0] < b->ints[0] ? -1 : a->ints[0] == b->ints[0] ? 0 : 1;
+}
+
 abstract class Node {
     function __construct(public Type type) {}
+
+    // What the values lie between, given that for each slot, or null if
+    // that isn't known.
+    function range(?Range[] slots): ?Range {
+        return null;
+    }
+
+    // Whether a condition may be true for some row, given what each slot's
+    // values lie between. When in doubt, it may.
+    function mayHold(?Range[] slots): bool {
+        return true;
+    }
 
     // The value for each row.
     abstract function eval(Batch batch): Column;
@@ -19,6 +50,15 @@ final class SlotNode extends Node {
     function eval(Batch batch): Column {
         return batch->columns[this->index];
     }
+
+    function range(?Range[] slots): ?Range {
+        return slots[this->index];
+    }
+
+    function mayHold(?Range[] slots): bool {
+        ?Range range = slots[this->index];
+        return range == null || (!range->none && (this->type != Type::Bool || range->high->ints[0] == 1));
+    }
 }
 
 final class ConstantNode extends Node {
@@ -28,6 +68,10 @@ final class ConstantNode extends Node {
 
     function eval(Batch batch): Column {
         return this->value;
+    }
+
+    function range(?Range[] slots): ?Range {
+        return new Range(this->value, this->value, this->value->isNull(0));
     }
 }
 
@@ -191,6 +235,21 @@ final class CompareNode extends Node {
         }
         return result;
     }
+
+    function mayHold(?Range[] slots): bool {
+        ?Range a = this->left->range(slots);
+        ?Range b = this->right->range(slots);
+        if ((a != null && a->none) || (b != null && b->none)) {
+            return false;
+        }
+        if (a == null || b == null) {
+            return true;
+        }
+        bool less = order_of(a->low, b->high) < 0;
+        bool greater = order_of(a->high, b->low) > 0;
+        bool equal = order_of(a->low, b->high) <= 0 && order_of(a->high, b->low) >= 0;
+        return (less && this->less == 1) || (equal && this->equal == 1) || (greater && this->greater == 1);
+    }
 }
 
 // AND and OR, where null means unknown: false AND null is false, but
@@ -230,6 +289,12 @@ final class LogicNode extends Node {
             result->ints[row] = aDecides || bDecides ? decisive : 1 - decisive;
         }
         return result;
+    }
+
+    function mayHold(?Range[] slots): bool {
+        bool left = this->left->mayHold(slots);
+        bool right = this->right->mayHold(slots);
+        return this->decisive == 0 ? left && right : left || right;
     }
 }
 
@@ -274,7 +339,7 @@ final class OneOfNode extends Node {
     // If one of the values is null, a value that isn't found might be it.
     private bool hasNull = false;
 
-    function __construct(private Node operand, Column[] values) {
+    function __construct(private Node operand, private Column[] values) {
         parent::__construct(Type::Bool);
         foreach (values as value) {
             if (value->isNull(0)) {
@@ -306,6 +371,12 @@ final class OneOfNode extends Node {
             }
         }
         return result;
+    }
+
+    function mayHold(?Range[] slots): bool {
+        ?Range range = this->operand->range(slots);
+        return range == null || (!range->none && array_any(this->values, fn(Column value) => !value->isNull(0)
+            && order_of(range->low, value) <= 0 && order_of(range->high, value) >= 0));
     }
 }
 
@@ -357,6 +428,21 @@ final class LikeNode extends Node {
             }
         }
         return preg_test(text, this->regex);
+    }
+
+    // For a pattern such as 'abc%', the text has to start with abc.
+    function mayHold(?Range[] slots): bool {
+        ?Range text = this->text->range(slots);
+        ?Range like = this->like->range(slots);
+        if ((text != null && text->none) || (like != null && like->none)) {
+            return false;
+        }
+        if (text == null || like == null || this->ignoreCase || like->low != like->high) {
+            return true;
+        }
+        string start = explode(explode(like->low->texts[0], "%")[0], "_")[0];
+        return strcmp(text->high->texts[0], start) >= 0
+            && (strcmp(text->low->texts[0], start) <= 0 || str_starts_with(text->low->texts[0], start));
     }
 }
 
@@ -455,9 +541,25 @@ final class CastNode extends Node {
         }
         return result;
     }
+
+    // An int as a double keeps its order. Nothing else is sure to.
+    function range(?Range[] slots): ?Range {
+        ?Range range = this->operand->range(slots);
+        if (range == null || this->type != Type::Double || this->operand->type != Type::Int) {
+            return null;
+        }
+        return range->none ? range : new Range(as_double(range->low), as_double(range->high));
+    }
 }
 
 // The int a double rounds to. Throws if there's none.
+private function as_double(Column value): Column {
+    Column result = Column::sized(Type::Double, 1);
+    result->constant = true;
+    result->doubles[0] = to_double(value->ints[0]);
+    return result;
+}
+
 private function double_to_int(double value): int {
     double whole = round(value);
     if (abs(whole) >= 9.2e18) {

@@ -10,6 +10,7 @@ import Field from "./reader";
 import Aggregate, Accumulator, Groups from "./groups";
 import Node, SlotNode, ConstantNode, ArithmeticNode, CompareNode, LogicNode, NotNode, IsNullNode, OneOfNode, LikeNode,
     WhenNode, CoalesceNode, CastNode, FunctionNode from "./nodes";
+import Filter from "./filter";
 import basename from "std/file";
 
 // Thrown for a name that no column has.
@@ -101,6 +102,8 @@ class Table {
 class Step {
     // Conditions on the table's own rows, before they're kept.
     public ?Node before = null;
+    // The same, for the file's reader.
+    public ?Filter filter = null;
     // What has to be equal: in the table's rows, and in the rows so far.
     public Node[] keys = [];
     public Node[] probes = [];
@@ -122,6 +125,8 @@ class Plan {
     public Table[] owners = [];
     // The conditions on the first table.
     public ?Node where = null;
+    // The same, for the file's reader.
+    public ?Filter filter = null;
     // For a query with groups: what to group by, and what to work out for
     // each group. `having`, `outputs`, and `orders` are then worked out from
     // those, or else from the file's rows.
@@ -474,7 +479,9 @@ private final class Planner {
         plan->first = waiting[first];
         array_splice(waiting, first, 1, []);
         int joined = this->bit(plan->first);
+        int[] slots = this->slotsOf(this->conditions, joined);
         plan->where = this->conditionsFor(joined);
+        plan->filter = this->filter(plan->where, slots);
         while (len(waiting) > 0) {
             int next = ordered ? 0 : this->nextTable(waiting, joined);
             Table table = waiting[next];
@@ -540,7 +547,9 @@ private final class Planner {
                     step->probes[] = convert(side == 1 ? b : a, type);
                 }
             }
+            int[] slots = this->slotsOf(on, bit);
             step->before = this->all(on, fn(Condition condition) => condition->tables == bit);
+            step->filter = this->filter(step->before, slots);
         }
         if (table->left) {
             step->matches = this->all(on, fn(Condition condition) => true);
@@ -565,6 +574,21 @@ private final class Planner {
             }
         }
         return all;
+    }
+
+    private function filter(?Node where, int[] slots): ?Filter {
+        return where == null ? null : new Filter(where, slots, len(this->plan->fields));
+    }
+
+    // The slots of the conditions that are only about some tables.
+    private function slotsOf(Condition[] conditions, int tables): int[] {
+        int[] slots = [];
+        foreach (conditions as condition) {
+            if ((condition->tables & ~tables) == 0) {
+                find_slots(condition->value, slots);
+            }
+        }
+        return slots;
     }
 
     // Finds the columns that names mean.
@@ -941,6 +965,17 @@ private function convert(Node node, Type type): Node {
     }
     Node cast = new CastNode(type, node);
     return node instanceof ConstantNode ? new ConstantNode(cast->eval(new Batch([], 1))) : cast;
+}
+
+private function find_slots(Expr value, int[] slots): void {
+    if (value instanceof Expr::Slot(index)) {
+        slots[] = index;
+        return;
+    }
+    value->rebuild(function(Expr part): Expr {
+        find_slots(part, slots);
+        return part;
+    });
 }
 
 // The type to compare two values as.

@@ -3,10 +3,11 @@
 import QueryException, RecordException from "./errors";
 import Column, Type, common_type from "./column";
 import Window from "./window";
-import Reader, BatchReader, Field from "./reader";
+import Reader, BatchReader, Field, Piece from "./reader";
 import CsvReader, CsvLayout, csv_layout, guess_delimiter from "./csv";
 import ParquetFile from "./schema";
-import ParquetReader from "./parquet";
+import ParquetReader, split_rows from "./parquet";
+import Filter from "./filter";
 import JsonReader, JsonFinder, Shape, json_shape, skip_to_object from "./json";
 import File, file_exists, is_dir, is_file, filesize, path_extension, temp_file, unlink from "std/file";
 import GzipReader from "std/compress";
@@ -20,13 +21,6 @@ class ReadOptions {
     public ?string delimiter = null;
     // Whether a CSV file's first line has the columns' names.
     public bool header = true;
-}
-
-// Part of a file: the records that start in [start, end). When `search` is
-// set, `start` may be in the middle of a record, and the first one after it
-// has to be found.
-class Piece {
-    function __construct(public int start, public int end, public bool search) {}
 }
 
 // Splits data.json:users.list into the file and what to query inside it,
@@ -339,11 +333,12 @@ final class Source {
         return true;
     }
 
-    // The file in up to `count` pieces.
-    function pieces(int count): Piece[] {
+    // The file in up to `count` pieces. Those of a Parquet file depend on
+    // what the filter leaves to read.
+    function pieces(int count, Field[] fields, ?Filter filter): Piece[] {
         ?ParquetFile parquet = this->parquet;
         if (parquet != null) {
-            return this->size < 1048576 ? [new Piece(0, parquet->rows, false)] : split_rows(parquet, count);
+            return split_rows(parquet, this->size, count, fields, filter);
         }
         int length = this->size - this->start;
         int parts = this->gzip || !this->splits || length < Source::SMALL ? 1 : min(count, length / 1048576);
@@ -357,10 +352,10 @@ final class Source {
 
     // Reads a piece's records. With `every`, a JSON key that isn't one of
     // the fields throws NewKeyException.
-    function reader(Piece piece, Field[] fields, bool every): BatchReader {
+    function reader(Piece piece, Field[] fields, bool every, ?Filter filter): BatchReader {
         ?ParquetFile parquet = this->parquet;
         if (parquet != null) {
-            return new ParquetReader(parquet, fields, piece->start, min(piece->end, parquet->rows));
+            return new ParquetReader(parquet, fields, piece->start, min(piece->end, parquet->rows), filter);
         }
         Window window = piece->search ? this->findStart(piece->start) : this->window(piece->start);
         if (this->json) {
@@ -408,33 +403,6 @@ final class Source {
         }
         return f"{this->name}, line {line}: {message}";
     }
-}
-
-// A Parquet file's rows in up to `count` pieces. They meet between groups of
-// rows where that keeps them about even, as part of a group takes longer to
-// find than all of one.
-private function split_rows(ParquetFile file, int count): Piece[] {
-    Piece[] pieces = [];
-    int each = file->rows / count;
-    int start = 0;
-    for (int part = 1; part <= count; part++) {
-        int end = part == count ? file->rows : each * part;
-        int near = each / 4 + 1;
-        if (part < count) {
-            foreach (file->groups as group) {
-                int apart = group->start < each * part ? each * part - group->start : group->start - each * part;
-                if (apart < near) {
-                    near = apart;
-                    end = group->start;
-                }
-            }
-        }
-        if (end > start || (part == count && len(pieces) == 0)) {
-            pieces[] = new Piece(start, end, false);
-            start = end;
-        }
-    }
-    return pieces;
 }
 
 // Opens a query's files.

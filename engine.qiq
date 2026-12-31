@@ -2,12 +2,13 @@
 import QueryException, RecordException from "./errors";
 import Column, Type, Batch from "./column";
 import Select from "./syntax";
-import Source, Piece, close_sources from "./source";
-import Reader, BatchReader, MisfitException, NewKeyException from "./reader";
+import Source, close_sources from "./source";
+import Reader, BatchReader, Piece, MisfitException, NewKeyException from "./reader";
 import Plan, AggregateCall, make_plan, UnknownColumnException from "./planner";
 import Groups from "./groups";
 import Node from "./nodes";
-import Joined, spread, keep from "./join";
+import Joined from "./join";
+import spread, keep from "./filter";
 import Writer, Format from "./output";
 import File, unlink, temp_file, file_get_contents from "std/file";
 import parallel, Task, WorkerException from "std/async";
@@ -210,7 +211,7 @@ private function read_joined(Plan plan, Source[] sources): ?(Joined[]) {
         Part part = new Part([]);
         guard(part, function(): void {
             BatchReader reader = source->reader(new Piece(source->start, Reader::END, false), step->table->fields,
-                step->table->every);
+                step->table->every, step->filter);
             while (true) {
                 ?Batch batch = reader->next();
                 if (batch == null) {
@@ -238,7 +239,7 @@ private function read_parts(Plan plan, Source[] sources, int jobs, ?Writer write
     }
     Joined[] joined = others;
     Source source = sources[plan->first->source];
-    Piece[] pieces = source->pieces(jobs);
+    Piece[] pieces = source->pieces(jobs, plan->first->fields, plan->filter);
     Task<Part>[] tasks = [];
     if (len(pieces) > 1) {
         foreach (pieces as piece) {
@@ -311,7 +312,7 @@ private function read_piece(Plan plan, Source source, Joined[] joined, Piece pie
     try {
         guard(part, function(): void {
             Pipeline pipeline = new Pipeline(plan, joined, part, writer, file);
-            BatchReader reader = source->reader(piece, plan->first->fields, plan->first->every);
+            BatchReader reader = source->reader(piece, plan->first->fields, plan->first->every, plan->filter);
             bool first = true;
             while (!pipeline->done) {
                 ?Batch batch = reader->next();
@@ -349,7 +350,7 @@ private final class Pipeline {
     function start(Batch batch): void {
         Batch rows = len(this->joined) == 0 ? batch : spread(batch, this->plan->first->fields, len(this->plan->fields));
         ?Node where = this->plan->where;
-        this->next(where == null ? rows : keep(rows, where), 0);
+        this->next(where == null || batch->checked ? rows : keep(rows, where), 0);
     }
 
     // Takes rows that have been through the steps before `step`.

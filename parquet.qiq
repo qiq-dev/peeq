@@ -1,7 +1,7 @@
 // Reads the rows of Parquet files.
 import QueryException from "./errors";
 import Column, Type, Batch, common_type from "./column";
-import BatchReader, Reader, Field, MisfitException from "./reader";
+import BatchReader, Reader, Field, Piece, MisfitException from "./reader";
 import ParquetFile, Node, Chunk, RowGroup, Kind, read_all from "./schema";
 import Thrift from "./thrift";
 import Values from "./values";
@@ -9,76 +9,186 @@ import hybrid, is_run, little_endian from "./encodings";
 import decompress from "./compression";
 import File from "std/file";
 import min, max from "std/math";
+import Filter from "./filter";
+import Range from "./nodes";
 
 // Reads the rows from number `start` up to `end`. A position is the number
-// of a row.
+// of a row. With a filter, only the rows that it holds for are read.
 final class ParquetReader extends BatchReader {
-    private File input;
     private Source[] sources = [];
     private int at;
     private int group = -1;
+    private Values values;
 
-    function __construct(private ParquetFile file, private Field[] fields, private int start, private int end) {
-        this->input = File::open(file->path);
+    function __construct(private ParquetFile file, private Field[] fields, private int start, private int end,
+        private ?Filter filter = null) {
+        File input = File::open(file->path);
         this->at = start;
-        Values values = new Values();
+        this->values = new Values();
         foreach (fields as field) {
-            Node node = file->root;
-            bool alone = true;
-            foreach (field->path as part) {
-                ?Node inside = node->find(part);
-                if (inside == null) {
-                    throw new QueryException("there's no column " + field->name);
-                }
-                node = inside;
-                alone = alone && !node->repeated;
-            }
+            (Node node, bool alone) = find_node(file, field);
             LeafReader[] leaves = [];
             for (int leaf = node->leaf; leaf < node->leaf + node->leaves; leaf++) {
-                leaves[] = new LeafReader(this->input, file->leaves[leaf], values);
+                leaves[] = new LeafReader(input, file->leaves[leaf], this->values);
             }
-            this->sources[] = new Source(node, leaves, alone && node->isLeaf());
+            this->sources[] = new Source(node, leaves, alone);
         }
     }
 
     function next(): ?Batch {
         this->firstPosition = this->start;
         this->position = this->end;
-        if (this->at >= this->end) {
-            return null;
+        RowGroup[] groups = this->file->groups;
+        ?Filter filter = this->filter;
+        while (this->at < this->end) {
+            bool entered = false;
+            while (this->group < 0 || this->at >= groups[this->group]->start + groups[this->group]->rows) {
+                this->group++;
+                entered = true;
+            }
+            RowGroup group = groups[this->group];
+            int end = min(this->end, group->start + group->rows);
+            if (entered && filter != null && !may_hold(this->file, group, this->fields, filter, this->values)) {
+                this->at = end;
+                continue;
+            }
+            int size = min(Reader::ROWS, end - this->at);
+            if (filter == null) {
+                Batch batch = new Batch(this->read(size, [], fn(Field field) => true), size);
+                this->at += size;
+                return batch;
+            }
+            // The columns that the filter uses come first: the others are
+            // only read if it holds for some row.
+            Column[] columns = this->read(size, [], fn(Field field) => filter->uses(field));
+            int[] rows = filter->rows(this->fields, columns, size);
+            if (len(rows) > 0) {
+                columns = this->read(size, columns, fn(Field field) => !filter->uses(field));
+                Batch batch = new Batch(columns, size);
+                if (len(rows) < size) {
+                    batch = batch->pick(rows);
+                }
+                batch->checked = true;
+                this->at += size;
+                return batch;
+            }
+            this->at += size;
         }
+        return null;
+    }
+
+    // Reads the next rows of the fields that are wanted. The others keep
+    // what's in `columns`, or are null.
+    private function read(int size, Column[] columns, function(Field): bool wanted): Column[] {
+        RowGroup group = this->file->groups[this->group];
+        Column[] result = [];
         try {
-            return this->batch();
+            foreach (this->sources as index => source) {
+                Field field = this->fields[index];
+                if (wanted(field)) {
+                    source->moveTo(group, this->at - group->start);
+                    result[] = source->read(size, field);
+                } else {
+                    result[] = len(columns) > 0 ? columns[index] : Column::allNull(field->type);
+                }
+            }
         } catch (QueryException e) {
             throw new QueryException(this->file->name + ": " + e->getMessage());
         } catch (LogicException e) {
             throw new QueryException(this->file->name + ": the Parquet file is damaged");
         }
+        return result;
     }
+}
 
-    private function batch(): Batch {
-        RowGroup[] groups = this->file->groups;
-        while (this->group < 0 || this->at >= groups[this->group]->start + groups[this->group]->rows) {
-            this->group++;
-            RowGroup group = groups[this->group];
-            if (this->at < group->start + group->rows) {
-                foreach (this->sources as source) {
-                    source->open(group, this->at - group->start);
-                }
+// What a field is in the file, and whether it's a column with one value, or
+// null, in each row.
+private function find_node(ParquetFile file, Field field): (Node, bool) {
+    Node node = file->root;
+    bool alone = true;
+    foreach (field->path as part) {
+        ?Node inside = node->find(part);
+        if (inside == null) {
+            throw new QueryException("there's no column " + field->name);
+        }
+        node = inside;
+        alone = alone && !node->repeated;
+    }
+    return (node, alone && node->isLeaf());
+}
+
+// Whether a filter may hold for some of a group's rows, going by what the
+// file says are the lowest and highest values.
+private function may_hold(ParquetFile file, RowGroup group, Field[] fields, Filter filter, Values values): bool {
+    ?Range[] ranges = [];
+    foreach (fields as field) {
+        ranges[] = filter->uses(field) ? range_of(file, group, field, values) : null;
+    }
+    return filter->mayHold(fields, ranges);
+}
+
+private function range_of(ParquetFile file, RowGroup group, Field field, Values values): ?Range {
+    (Node node, bool alone) = find_node(file, field);
+    if (!alone) {
+        return null;
+    }
+    Chunk chunk = group->chunks[node->leaf];
+    if (chunk->allNull) {
+        Column none = Column::allNull(field->type);
+        return new Range(none, none, true);
+    }
+    ?(byte[]) low = chunk->low;
+    ?(byte[]) high = chunk->high;
+    if (low == null || high == null) {
+        return null;
+    }
+    ?Column lowest = values->bound(node, low);
+    ?Column highest = values->bound(node, high);
+    if (lowest == null || highest == null || common_type(field->type, lowest->type) != field->type
+        || common_type(field->type, highest->type) != field->type
+        || (field->type->isText() && !lowest->type->isText())) {
+        return null;
+    }
+    return new Range(fit(lowest, field), fit(highest, field));
+}
+
+// The rows to read, in up to `count` pieces with about as much to do in
+// each. They meet between groups of rows where that keeps them about even,
+// as part of a group takes longer to find than all of one.
+function split_rows(ParquetFile file, int size, int count, Field[] fields, ?Filter filter): Piece[] {
+    // How many rows there are to read before each group.
+    int[] before = [];
+    int total = 0;
+    Values values = new Values();
+    foreach (file->groups as group) {
+        before[] = total;
+        total += filter == null || may_hold(file, group, fields, filter, values) ? group->rows : 0;
+    }
+    Piece[] pieces = [];
+    int start = 0;
+    // Little isn't worth sharing.
+    int parts = to_double(size) * to_double(total) < 1048576.0 * to_double(file->rows) ? 1 : count;
+    for (int part = 1; part < parts; part++) {
+        int target = total / parts * part;
+        int near = total / parts / 4 + 1;
+        int end = start;
+        foreach (file->groups as index => group) {
+            int apart = before[index] < target ? target - before[index] : before[index] - target;
+            if (before[index] <= target && end < group->start + min(target - before[index], group->rows)) {
+                end = group->start + min(target - before[index], group->rows);
+            }
+            if (apart < near) {
+                end = group->start;
+                break;
             }
         }
-        RowGroup group = groups[this->group];
-        int size = min(Reader::ROWS, min(this->end, group->start + group->rows) - this->at);
-        foreach (this->sources as source) {
-            size = min(size, source->available());
+        if (end > start) {
+            pieces[] = new Piece(start, end, false);
+            start = end;
         }
-        Column[] columns = [];
-        foreach (this->sources as index => source) {
-            columns[] = fit(source->read(size), this->fields[index]);
-        }
-        this->at += size;
-        return new Batch(columns, size);
     }
+    pieces[] = new Piece(start, file->rows, false);
+    return pieces;
 }
 
 // Makes a column have the type that the query was planned with.
@@ -104,30 +214,49 @@ private function fit(Column column, Field field): Column {
 // Reads one of a query's fields: a column as it is, or else a list, map, or
 // struct, put together from its columns as JSON.
 private final class Source {
+    // Where it is: which row, of the group that starts with which.
+    private int group = -1;
+    private int row = 0;
+
     // `alone` is for a column with one value, or null, in each row.
     function __construct(private Node node, private LeafReader[] leaves, private bool alone) {}
 
-    // Goes to a row of a group.
-    function open(RowGroup group, int row): void {
+    // Goes to a row of a group, which is further on than the last ones read.
+    function moveTo(RowGroup group, int row): void {
+        bool same = this->group == group->start;
+        int skipped = same ? row - this->row : row;
         foreach (this->leaves as index => leaf) {
-            leaf->open(group->chunks[this->node->leaf + index]);
+            if (!same) {
+                leaf->open(group->chunks[this->node->leaf + index]);
+            }
             if (this->alone) {
-                leaf->skipValues(row);
+                leaf->skipValues(skipped);
             } else {
-                leaf->skipRows(row);
+                leaf->skipRows(skipped);
             }
         }
+        this->group = group->start;
+        this->row = row;
     }
 
-    // How many rows can be read at once.
-    function available(): int {
-        return this->alone ? this->leaves[0]->available() : Reader::ROWS;
-    }
-
-    function read(int rows): Column {
-        if (this->alone) {
-            return this->leaves[0]->read(rows);
+    function read(int rows, Field field): Column {
+        this->row += rows;
+        if (!this->alone) {
+            return fit(this->assemble(rows), field);
         }
+        LeafReader leaf = this->leaves[0];
+        int size = min(rows, leaf->available());
+        Column column = fit(leaf->read(size), field);
+        while (size < rows) {
+            // The rest is in the next page.
+            int more = min(rows - size, leaf->available());
+            column->appendAll(fit(leaf->read(more), field), more);
+            size += more;
+        }
+        return column;
+    }
+
+    private function assemble(int rows): Column {
         Column column = Column::sized(Type::Json, rows);
         LeafReader first = this->leaves[0];
         for (int row = 0; row < rows; row++) {

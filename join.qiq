@@ -7,40 +7,7 @@ import JsonReader, unnest_elements from "./json";
 import Window from "./window";
 import Grouper from "./groups";
 import Node from "./nodes";
-
-// Puts a table's columns where the query's expressions look for them. The
-// other tables' are null.
-function spread(Batch batch, Field[] fields, int width): Batch {
-    Column[] columns = array_repeat(Column::allNull(Type::Null), width);
-    foreach (fields as index => field) {
-        columns[field->slot] = batch->columns[index];
-    }
-    return new Batch(columns, batch->size);
-}
-
-// The rows for which a condition is true.
-private function keep(Batch batch, Node condition): Batch {
-    Column holds = condition->eval(batch);
-    if (holds->constant) {
-        return holds->ints[0] == 1 && !holds->isNull(0) ? batch : new Batch(batch->columns, 0);
-    }
-    int[] rows = [];
-    int[] values = holds->ints;
-    if (len(holds->nulls) == 0) {
-        for (int row = 0; row < batch->size; row++) {
-            if (values[row] == 1) {
-                rows[] = row;
-            }
-        }
-    } else {
-        for (int row = 0; row < batch->size; row++) {
-            if (values[row] == 1 && !holds->nulls[row]) {
-                rows[] = row;
-            }
-        }
-    }
-    return len(rows) == batch->size ? batch : batch->pick(rows);
-}
+import spread, keep from "./filter";
 
 // A table to join, with its rows if it's a file. An array's come from the
 // rows it's joined to.
@@ -68,7 +35,7 @@ final class Joined {
         Field[] fields = this->table->fields;
         Batch rows = spread(batch, fields, len(this->plan->fields));
         ?Node before = this->step->before;
-        if (before != null) {
+        if (before != null && !batch->checked) {
             rows = keep(rows, before);
         }
         if (rows->size == 0) {

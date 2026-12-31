@@ -2,7 +2,7 @@ import Test from "std/testing";
 import query, export, describe, Query, Rows, ColumnInfo from "./peeq";
 import QueryException from "./errors";
 import run from "./cli";
-import ParquetFile from "./schema";
+import ParquetFile, Chunk from "./schema";
 import ParquetReader from "./parquet";
 import Field from "./reader";
 import Batch, Type from "./column";
@@ -431,6 +431,44 @@ function test_parquet_in_parts(Test t): void {
         }
         t->equal([rows, right], [5000, 5000]);
     }
+}
+
+// What a query on plain.parquet gives when a part of the file is spoiled: an
+// error, unless that part isn't read.
+function with_spoiled(int from, int to, string sql): string {
+    byte[] data = file_get_bytes("testdata/plain.parquet");
+    for (int at = from; at < to; at++) {
+        data[at] = 255;
+    }
+    string path = temp_file("peeq-test-");
+    file_put_bytes(path, data);
+    try {
+        return query(str_replace(sql, "@", "'" + path + "'"))->toJson();
+    } catch (QueryException e) {
+        return "error";
+    } finally {
+        unlink(path);
+    }
+}
+
+function test_skipping_in_parquet(Test t): void {
+    // The first group of rows has d from 0 to 499.75.
+    int end = new ParquetFile("test", "testdata/plain.parquet")->groups[1]->chunks[0]->start;
+    foreach (["d = 1000.25", "d > 1000 and d < 1000.5", "d in (1000.25, -7)", "d between 1000.25 and 1000.3",
+        "1000.25 = d or d < -1", "d = 1000.25 and s like 'item 1333%'"] as where) {
+        t->equal(with_spoiled(4, end, "select d from @ where " + where), `[{"d":1000.25}]`);
+    }
+    foreach (["d = 499.75", "d <= 0", "d <> 1000", "not d = 1000", "d + 0 = 1000.25", "d > 1000 or n = 3"] as where) {
+        t->equal(with_spoiled(4, end, "select d from @ where " + where), "error");
+    }
+    t->equal(with_spoiled(4, end, "select count(*) as n from testdata/nested.parquet x join @ y on y.d = 1000"),
+        `[{"n":3}]`);
+
+    // Other columns are only read where the condition holds.
+    Chunk names = new ParquetFile("test", "testdata/plain.parquet")->groups[0]->chunks[1];
+    t->equal(with_spoiled(names->start, names->end - 100, "select s from @ where d + 0 = 1000.25"),
+        `[{"s":"item 1333"}]`);
+    t->equal(with_spoiled(names->start, names->end - 100, "select s from @ where d + 0 = 1"), "error");
 }
 
 function test_damaged_parquet(Test t): void {

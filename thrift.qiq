@@ -52,6 +52,12 @@ final class Thrift {
         return this->field(id)?->inside ?? [];
     }
 
+    // A string's bytes, or null if it isn't there.
+    function bytes(int id): ?(byte[]) {
+        ?Thrift value = this->field(id);
+        return value == null ? null : value->data[value->from:value->to];
+    }
+
     function text(int id): string {
         ?Thrift value = this->field(id);
         return value == null ? "" : bytes_to_string(value->data[value->from:value->to]);

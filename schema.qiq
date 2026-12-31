@@ -115,7 +115,31 @@ final class Node {
 
 // Where a column's values are, for some of the rows.
 final class Chunk {
+    // The lowest and highest value, as they're stored, if the file says.
+    public ?(byte[]) low = null;
+    public ?(byte[]) high = null;
+    public bool allNull = false;
+
     function __construct(public int start, public int end, public int values, public int codec) {}
+
+    // `ordered` is whether the file says how it compares text and such.
+    function learn(Node node, ?Thrift statistics, bool ordered): void {
+        if (statistics == null) {
+            return;
+        }
+        this->allNull = node->repeats == 0 && this->values > 0 && statistics->int(3, -1) == this->values;
+        if (ordered) {
+            this->low = statistics->bytes(6);
+            this->high = statistics->bytes(5);
+        }
+        // The older form is only right for numbers with a sign, and unsure
+        // about NaN.
+        if (this->low == null && this->high == null && (node->storage == 1 || node->storage == 2)
+            && node->kind != Kind::Unsigned && node->kind != Kind::Huge) {
+            this->low = statistics->bytes(2);
+            this->high = statistics->bytes(1);
+        }
+    }
 }
 
 final class RowGroup {
@@ -176,7 +200,7 @@ final class ParquetFile {
             if (rows->rows < 0 || len(columns) != len(this->leaves)) {
                 throw new QueryException("the Parquet file is damaged");
             }
-            foreach (columns as column) {
+            foreach (columns as index => column) {
                 ?Thrift about = column->field(3);
                 if (about == null || column->field(8) != null) {
                     throw new QueryException("the Parquet file is encrypted");
@@ -196,7 +220,9 @@ final class ParquetFile {
                 // Some older writers left the dictionary's header out of the
                 // size.
                 end = min(end + 100, size - 8 - length);
-                rows->chunks[] = new Chunk(start, end, about->int(5, 0), about->int(4, 0));
+                Chunk chunk = new Chunk(start, end, about->int(5, 0), about->int(4, 0));
+                chunk->learn(this->leaves[index], about->field(12), meta->field(7) != null);
+                rows->chunks[] = chunk;
             }
             this->groups[] = rows;
             this->rows += rows->rows;
