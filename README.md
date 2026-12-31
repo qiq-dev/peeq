@@ -36,6 +36,8 @@ peeq reads CSV, TSV, JSON (an array of objects), and JSON Lines, gzipped or not.
 
 **Types** come from the values. A CSV column is `int`, `double`, or `bool` only if every value read is one; otherwise it's `text`. So `00123` and `+44` stay as they are, and a column of them is text: compare it with `'00123'`. Dates are text, which sorts and compares correctly when they're written `2026-12-31`.
 
+**Arrays inside JSON.** If the rows are in an array inside an object, name it after the file: `from data.json:users`, or `from data.json:result.users` for one that's further in. `peeq data.json` lists the arrays a file has.
+
 **JSON.** `user.name` is the key `name` in the object `user`. An object or array is a `json` value: it can be selected and written out again as JSON.
 
 ## SQL

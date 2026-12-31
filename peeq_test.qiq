@@ -13,10 +13,15 @@ function users(): string {
 // Runs a query on a file with the given text, called @ in the query, and
 // returns its rows as JSON.
 function on(string text, string sql, int jobs = 1): string {
+    return on_part(text, "", sql, jobs);
+}
+
+// As `on`, for part of the file.
+function on_part(string text, string part, string sql, int jobs = 1): string {
     string path = temp_file("peeq-test-");
     file_put_contents(path, text);
     try {
-        return new Query(str_replace(sql, "@", "'" + path + "'"))->jobs(jobs)->run()->toJson();
+        return new Query(str_replace(sql, "@", "'" + path + part + "'"))->jobs(jobs)->run()->toJson();
     } finally {
         unlink(path);
     }
@@ -124,6 +129,26 @@ function test_json(Test t): void {
     t->equal(on("[\n  {\"a\": 1, \"b\": {\"c\" : \" d \"}},\n  {\"a\": \"x\"}\n]", "select * from @"),
         `[{"a":"1","b":{"c":" d "}},{"a":"x","b":null}]`);
     t->equal(on("[]", "select count(*) n from @"), `[{"n":0}]`);
+}
+
+function test_arrays_inside_json(Test t): void {
+    string text = `{"note": "a ] and \"}", "n": 1.5, "data": {"list": [{"a": 1}, {"a": 2, "b": [{"c": 3}]}], "none": []}, "after": [{"a": 9}]}`;
+    t->equal(on_part(text, ":data.list", "select a from @ order by a desc"), `[{"a":2},{"a":1}]`);
+    t->equal(on_part(text, ":after", "select * from @"), `[{"a":9}]`);
+    t->equal(on_part(text, ":data.none", "select count(*) n from @"), `[{"n":0}]`);
+    // An object is one row.
+    t->equal(on_part(text, ":data", "select none from @"), `[{"none":[]}]`);
+    contains(t, error_of(fn() => on_part(text, ":nope", "select * from @")), "; its arrays are: data.list, after");
+    contains(t, error_of(fn() => on_part(text, ":n", "select * from @")), "there's no array or object 'n'");
+    // Large enough for several processes and many reads.
+    string[] rows = [];
+    for (int i = 0; i < 120000; i++) {
+        rows[] = "{\"id\":" + to_string(i) + ",\"t\":\"some text to take up room ]}\"}";
+    }
+    string large = "{\"x\":[{\"id\":-1}],\"rows\":[\n" + implode(rows, ",\n") + "\n],\n\"y\":[\n{\"id\":-5}\n]}";
+    t->equal(on_part(large, ":rows", "select count(*) n, min(id) a, max(id) b from @", 3),
+        `[{"n":120000,"a":0,"b":119999}]`);
+    t->equal(on_part(large, ":y", "select id from @"), `[{"id":-5}]`);
 }
 
 // A file large enough to be read by several processes, whose types and keys

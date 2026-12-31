@@ -42,6 +42,17 @@ function describe(string path): ColumnInfo[] {
     }
 }
 
+// The arrays of objects inside a JSON file, which can be queried by putting
+// their name after the file's: "users" in data.json is data.json:users.
+function arrays(string path): string[] {
+    Source source = new Source(path, path, new ReadOptions());
+    try {
+        return source->arrays();
+    } finally {
+        source->close();
+    }
+}
+
 // A column's name, and its type: "bool", "int", "double", "text", "json",
 // or "null" if it has only nulls.
 class ColumnInfo {

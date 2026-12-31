@@ -5,7 +5,7 @@ import Column, Type, common_type from "./column";
 import Window from "./window";
 import Reader, Field from "./reader";
 import CsvReader, CsvLayout, csv_layout, guess_delimiter from "./csv";
-import JsonReader, Shape, json_shape, skip_to_object from "./json";
+import JsonReader, JsonFinder, Shape, json_shape, skip_to_object from "./json";
 import File, file_exists, is_dir, is_file, filesize, path_extension, temp_file, unlink from "std/file";
 import GzipReader from "std/compress";
 import min from "std/math";
@@ -27,6 +27,20 @@ class Piece {
     function __construct(public int start, public int end, public bool search) {}
 }
 
+// Splits data.json:users.list into the file and what to query inside it,
+// which is "" if that's all of it.
+function split_path(string path): (string, string) {
+    if (path != "-" && !file_exists(path)) {
+        string[] parts = explode(path, ":");
+        string inside = parts[len(parts) - 1];
+        string file = path[:len(path) - len(inside) - 1];
+        if (len(parts) > 1 && inside != "" && (file == "-" || file_exists(file))) {
+            return (file, inside);
+        }
+    }
+    return (path, "");
+}
+
 final class Source {
     // Less than this isn't worth sharing among processes.
     const int SMALL = 4194304;
@@ -44,20 +58,25 @@ final class Source {
     // Whether records tend to start on a new line, so that a reader can
     // start in the middle of the file.
     private bool splits = false;
+    // The path of what to query inside a JSON file, or "".
+    private string inside = "";
     // Where standard input was saved.
     private string saved = "";
 
     // `name` is what messages call the file.
     function __construct(public string name, private string path, ReadOptions options) {
         this->shape = new Shape([]);
-        if (path == "-") {
+        (string file, string inside) = split_path(path);
+        this->path = file;
+        this->inside = inside;
+        if (file == "-") {
             this->name = "standard input";
             this->save();
-        } else if (!file_exists(path)) {
+        } else if (!file_exists(file)) {
             throw new QueryException(path + ": no such file");
-        } else if (is_dir(path)) {
+        } else if (is_dir(file)) {
             throw new QueryException(path + " is a directory: a query reads one file");
-        } else if (!is_file(path)) {
+        } else if (!is_file(file)) {
             // A pipe, such as <(command) in a shell: read once.
             this->save();
         }
@@ -101,11 +120,19 @@ final class Source {
 
         Window window = this->window(0);
         window->more(0);
-        string format = options->format ?? this->guessFormat(window->data);
+        string format = options->format ?? (this->inside == "" ? this->guessFormat(window->data) : "json");
         if (!in_array(["csv", "tsv", "json", "jsonl"], format)) {
             throw new QueryException("can't read the format '" + format + "': it's csv, tsv, json, or jsonl");
         }
         this->json = format == "json" || format == "jsonl";
+        if (this->inside != "") {
+            this->narrow();
+            window = this->window(this->start);
+            window->more(0);
+            this->splits = has_object_line(window->data);
+            this->shape = json_shape(window, false);
+            return;
+        }
         if (this->json) {
             this->start = skip_byte_order_mark(window->data);
             this->splits = has_object_line(window->data);
@@ -132,6 +159,30 @@ final class Source {
         }
     }
 
+    // Limits what's read to the part of the file that was asked for.
+    private function narrow(): void {
+        if (!this->json) {
+            throw new QueryException(this->name + ": only JSON has something inside it to name after a :");
+        }
+        JsonFinder finder = new JsonFinder(this->window(0));
+        if (finder->find(explode(this->inside, "."))) {
+            this->start = finder->start;
+            this->size = finder->end;
+            return;
+        }
+        this->shape = json_shape(this->window(0), false);
+        string[] arrays = this->arrays();
+        throw new QueryException("there's no array or object '" + this->inside + "' in "
+            + (this->saved == "" ? this->path : "standard input")
+            + (len(arrays) == 0 ? "" : "; its arrays are: " + implode(arrays, ", ")));
+    }
+
+    // The paths of the arrays of objects in the file, if it's one object
+    // rather than many rows.
+    function arrays(): string[] {
+        return this->json ? this->shape->arrays() : [];
+    }
+
     private function guessFormat(byte[] data): string {
         string name = strtolower(this->name);
         if (str_ends_with(name, ".gz")) {
@@ -153,7 +204,12 @@ final class Source {
     private function window(int start): Window {
         if (this->gzip) {
             GzipReader reader = GzipReader::open(this->path);
-            Window window = new Window(fn(int length) => reader->read(length));
+            int[] left = [this->size];
+            Window window = new Window(function(int length): byte[] {
+                byte[] data = reader->read(min(length, left[0]));
+                left[0] -= len(data);
+                return data;
+            });
             // There's no seeking in gzip.
             while (window->base + len(window->data) < start && !window->ended) {
                 window->more(len(window->data));
@@ -166,7 +222,12 @@ final class Source {
         }
         File file = File::open(this->path);
         file->seek(start);
-        return new Window(fn(int length) => file->read(length), start);
+        int[] left = [this->size - start];
+        return new Window(function(int length): byte[] {
+            byte[] data = left[0] <= 0 ? [] : file->read(min(length, left[0]));
+            left[0] -= len(data);
+            return data;
+        }, start);
     }
 
     // The columns SELECT * selects.

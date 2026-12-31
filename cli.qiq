@@ -1,6 +1,7 @@
 // The peeq command: its arguments, and what it does with them.
 import QueryException from "./errors";
-import Query, Rows, ColumnInfo from "./peeq";
+import Query, arrays, Rows, ColumnInfo from "./peeq";
+import split_path from "./source";
 import File, file_exists from "std/file";
 import preg_test from "std/regex";
 
@@ -13,7 +14,8 @@ Runs SQL on a CSV or JSON file:
   peeq "select country, count(*) from users.csv group by country"
 
 With just a file, shows its columns and first rows. The file can be gzipped,
-and - is standard input. Quote a file's name if it has spaces: from 'my file.csv'.
+and - is standard input. For an array inside a JSON object, put its name after
+the file's: from data.json:users. Quote a file's name if it has spaces: from 'my file.csv'.
 
   -o, --output <file>      write the rows to a file: .csv, .tsv, .json, or .jsonl
   -f, --format <format>    how to write them: table (the default), csv, tsv,
@@ -136,6 +138,11 @@ private function one_of(string name, string given, string[] choices): string {
     return strtolower(given);
 }
 
+private function names_file(string text): bool {
+    string file = split_path(text)[0];
+    return file == "-" || file_exists(file);
+}
+
 // Runs the command, and returns its exit status: 0, 1 if the query can't be
 // run, or 2 if the arguments are wrong.
 function run(string[] args): int {
@@ -155,7 +162,7 @@ function run(string[] args): int {
                 : "give one query, in quotes, so that the shell passes it as one argument");
         }
         string sql = options->arguments[0];
-        if (sql == "-" || file_exists(sql)) {
+        if (names_file(sql)) {
             if (options->output == "" && options->format == "") {
                 look(options, sql);
                 return 0;
@@ -195,4 +202,16 @@ private function look(Options options, string path): void {
     println();
     string[] columns = array_map(rows->columns(), fn(ColumnInfo column) => column->name + " " + column->type);
     println(implode(columns, ", "));
+
+    // An object with the rows inside it is one row, which isn't much use.
+    if (rows->count() == 1 && options->input == "" && split_path(path)[0] != "-") {
+        string[] inside = arrays(path);
+        if (len(inside) > 0) {
+            string before = path + (split_path(path)[1] == "" ? ":" : ".");
+            println("\nTo query an array inside it, name it after the file:");
+            foreach (inside as name) {
+                println("  " + before + name);
+            }
+        }
+    }
 }
