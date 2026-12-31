@@ -1,6 +1,6 @@
 # peeq
 
-SQL for CSV, JSON, and Parquet files: on the command line, or as a library in your own [qiq](https://qiq-lang.com/) programs. It's one 3 MB program that needs nothing else installed, no database, and no import step.
+SQL for CSV, JSON, and Parquet files: on the command line, or as a library in your own [qiq](https://qiq-lang.com/) programs. It's one 4 MB program that needs nothing else installed, no database, and no import step.
 
 ```sh
 peeq "select country, count(*) as users, avg(age) from users.csv group by country order by users desc"
@@ -25,12 +25,12 @@ curl -s https://example.com/data.json | peeq "select id, user.name from - limit 
 Download the program for Linux on x86-64:
 
 ```sh
-curl -fLo peeq https://github.com/qiq-dev/peeq/releases/download/v0.4.0/peeq-0.4.0-x86_64-linux
+curl -fLo peeq https://github.com/qiq-dev/peeq/releases/download/v0.5.0/peeq-0.5.0-x86_64-linux
 chmod +x peeq
 sudo mv peeq /usr/local/bin/
 ```
 
-On arm64, such as AWS Graviton or a 64-bit Raspberry Pi, download `peeq-0.4.0-aarch64-linux` instead. All versions, with their checksums, are on the [releases page](https://github.com/qiq-dev/peeq/releases).
+On arm64, such as AWS Graviton or a 64-bit Raspberry Pi, download `peeq-0.5.0-aarch64-linux` instead. All versions, with their checksums, are on the [releases page](https://github.com/qiq-dev/peeq/releases).
 
 It's a single static executable, so you can also copy it to any other Linux machine of the same architecture.
 
@@ -254,7 +254,7 @@ Against [DuckDB](https://duckdb.org/) 1.4.3, the fastest tool of this kind that 
 
 The CSV file has 5 million rows (293 MB) and the JSON Lines file 2 million (255 MB). Both are made up, and were already in the disk cache. Each time is the best of five.
 
-DuckDB does far more, and is much quicker when there are many groups. Joining 5 million rows to 200,000 users and their 50 teams took peeq 0.52 s and DuckDB 0.34 s. peeq is 3 MB to its 57 MB, and starts faster.
+DuckDB does far more, and is much quicker when there are many groups. Joining 5 million rows to 200,000 users and their 50 teams took peeq 0.52 s and DuckDB 0.34 s. peeq is 4 MB to its 57 MB, and starts faster.
 
 Window functions are where DuckDB is furthest ahead. On another CSV file with 5 million rows (213 MB), with times the best of three:
 
