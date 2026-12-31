@@ -1,5 +1,6 @@
 // Puts rows in the order that ORDER BY asks for.
 import Column, Type from "./column";
+import min, max, is_finite from "std/math";
 
 // What to order rows by.
 final class Sorter {
@@ -7,7 +8,12 @@ final class Sorter {
 
     // Below 0 if row `a` goes before row `b`, or 0 if either may.
     function compare(int a, int b): int {
-        for (int index = 0; index < len(this->by); index++) {
+        return this->compareFrom(0, a, b);
+    }
+
+    // The same, but only by the columns from `first` on.
+    function compareFrom(int first, int a, int b): int {
+        for (int index = first; index < len(this->by); index++) {
             int result = compare_values(this->by[index], a, b, this->descending[index], this->nullsFirst[index]);
             if (result != 0) {
                 return result;
@@ -16,13 +22,351 @@ final class Sorter {
         return 0;
     }
 
-    // The rows in order. Ones that are equal stay in the order of their
-    // numbers.
+    // The rows in order. Ones that are equal stay in the order they were in.
     function sort(int[] rows): int[] {
-        return usort(rows, function(int a, int b): int {
-            int result = this->compare(a, b);
-            return result == 0 ? a - b : result;
-        });
+        if (len(rows) < 256) {
+            return this->byComparing(rows, 0);
+        }
+        return new RadixSort(this, this->by, this->descending, this->nullsFirst, rows)->sort();
+    }
+
+    // Sorts a few rows that are equal in the columns before `column`.
+    function byComparing(int[] rows, int column): int[] {
+        int size = len(rows);
+        if (size > 16) {
+            int[] places = usort(all_rows(size), function(int a, int b): int {
+                int result = this->compareFrom(column, rows[a], rows[b]);
+                return result == 0 ? a - b : result;
+            });
+            return array_map(places, fn(int place) => rows[place]);
+        }
+        int[] sorted = rows[:];
+        for (int next = 1; next < size; next++) {
+            int row = sorted[next];
+            int at = next;
+            while (at > 0 && this->compareFrom(column, sorted[at - 1], row) > 0) {
+                sorted[at] = sorted[at - 1];
+                at--;
+            }
+            sorted[at] = row;
+        }
+        return sorted;
+    }
+}
+
+// Sorts many rows without comparing them. Each value of a column becomes a
+// number of up to 33 bits, its key, so that a smaller one never has a larger
+// key. The rows are put in the order of those, 11 bits at a time. Rows with
+// the same key are then sorted by more of the value, or by the next column.
+private final class RadixSort {
+    private int[] keys;
+    // Where the rows and keys go in every other pass.
+    private int[] otherRows;
+    private int[] otherKeys;
+    // Whether the last keys made say all there is to know about the values.
+    private bool exact = false;
+
+    function __construct(private Sorter sorter, private Column[] by, private bool[] descending,
+        private bool[] nullsFirst, private int[] given) {
+        // The caller's rows stay as they are.
+        this->given = given[:];
+        this->keys = new int[len(given)];
+        this->otherRows = new int[len(given)];
+        this->otherKeys = new int[len(given)];
+    }
+
+    function sort(): int[] {
+        this->part(0, len(this->given), 0, 0, 0);
+        return this->given;
+    }
+
+    // Sorts the rows from `start` to `end`, which are equal in the columns
+    // before `index`, and in the first `known` bytes of that one if it's
+    // text. `depth` is how often this column has been gone over already.
+    private function part(int start, int end, int index, int known, int depth): void {
+        while (index < len(this->by) && this->by[index]->constant) {
+            index++;
+            known = 0;
+            depth = 0;
+        }
+        if (index == len(this->by) || end - start < 2) {
+            return;
+        }
+        // Values that are very unevenly spread could take too many rounds.
+        if (end - start < 256 || depth > 12) {
+            this->compare(start, end, index);
+            return;
+        }
+        Column column = this->by[index];
+        if (len(column->nulls) > 0 && depth == 0) {
+            int nulls = this->splitNulls(start, end, column, this->nullsFirst[index]);
+            if (nulls > 0) {
+                int from = this->nullsFirst[index] ? start : end - nulls;
+                this->part(from, from + nulls, index + 1, 0, 0);
+                if (from == start) {
+                    start += nulls;
+                } else {
+                    end -= nulls;
+                }
+                this->part(start, end, index, 0, 1);
+                return;
+            }
+        }
+
+        int top = 0;
+        if (column->type == Type::Double) {
+            top = this->doubleKeys(start, end, column->doubles);
+        } else if (column->type->isText()) {
+            top = this->textKeys(start, end, column->texts, known);
+            if (top == 0 && !this->exact) {
+                // All the same so far: go on from where they differ.
+                known = this->alike(start, end, column->texts, known + 4);
+                top = this->textKeys(start, end, column->texts, known);
+            }
+            known += 4;
+        } else {
+            top = this->intKeys(start, end, column->ints);
+        }
+        if (top < 0) {
+            this->compare(start, end, index);
+            return;
+        }
+        bool exact = this->exact;
+        if (top > 0) {
+            if (this->descending[index]) {
+                int[] keys = this->keys;
+                for (int at = start; at < end; at++) {
+                    keys[at] = top - keys[at];
+                }
+            }
+            this->byKeys(start, end, top);
+        }
+        if (exact && index + 1 == len(this->by)) {
+            return;
+        }
+        int[] keys = this->keys;
+        int first = start;
+        for (int at = start + 1; at <= end; at++) {
+            if (at < end && keys[at] == keys[first]) {
+                continue;
+            }
+            if (at - first > 1) {
+                if (exact) {
+                    this->part(first, at, index + 1, 0, 0);
+                } else {
+                    this->part(first, at, index, known, depth + 1);
+                }
+            }
+            first = at;
+        }
+    }
+
+    private function compare(int start, int end, int index): void {
+        int[] rows = this->given;
+        if (end - start == 2) {
+            int row = rows[start];
+            if (this->sorter->compareFrom(index, row, rows[start + 1]) > 0) {
+                rows[start] = rows[start + 1];
+                rows[start + 1] = row;
+            }
+            return;
+        }
+        foreach (this->sorter->byComparing(rows[start:end], index) as at => row) {
+            rows[start + at] = row;
+        }
+    }
+
+    // Puts the rows with nulls before or after the others, and returns how
+    // many there are.
+    private function splitNulls(int start, int end, Column column, bool first): int {
+        int[] rows = this->given;
+        int[] others = this->otherRows;
+        bool[] nulls = column->nulls;
+        int count = 0;
+        for (int at = start; at < end; at++) {
+            count += nulls[rows[at]] ? 1 : 0;
+        }
+        if (count == 0) {
+            return 0;
+        }
+        int nextNull = first ? start : end - count;
+        int next = first ? start + count : start;
+        for (int at = start; at < end; at++) {
+            int row = rows[at];
+            if (nulls[row]) {
+                others[nextNull] = row;
+                nextNull++;
+            } else {
+                others[next] = row;
+                next++;
+            }
+        }
+        for (int at = start; at < end; at++) {
+            rows[at] = others[at];
+        }
+        return count;
+    }
+
+    // These make the keys, from 0 up, and return the highest, or -1 if they
+    // can't.
+
+    private function intKeys(int start, int end, int[] values): int {
+        int[] rows = this->given;
+        int[] keys = this->keys;
+        int least = values[rows[start]];
+        int most = least;
+        for (int at = start; at < end; at++) {
+            int value = values[rows[at]];
+            keys[at] = value;
+            if (value < least) {
+                least = value;
+            } else if (value > most) {
+                most = value;
+            }
+        }
+        // Without the last bits, if they're too far apart. Below 0 is when
+        // the difference is too large for an int.
+        int shift = 0;
+        while ((most >> shift) - (least >> shift) < 0 || (most >> shift) - (least >> shift) >= 1 << 33) {
+            shift++;
+        }
+        least = least >> shift;
+        for (int at = start; at < end; at++) {
+            keys[at] = (keys[at] >> shift) - least;
+        }
+        this->exact = shift == 0;
+        return (most >> shift) - least;
+    }
+
+    private function doubleKeys(int start, int end, double[] values): int {
+        int[] rows = this->given;
+        int[] keys = this->keys;
+        double least = values[rows[start]];
+        double most = least;
+        for (int at = start; at < end; at++) {
+            double value = values[rows[at]];
+            if (value < least) {
+                least = value;
+            } else if (value > most) {
+                most = value;
+            }
+        }
+        this->exact = least == most;
+        if (least == most) {
+            for (int at = start; at < end; at++) {
+                keys[at] = 0;
+            }
+            return 0;
+        }
+        int top = (1 << (end - start > 100000 ? 33 : 22)) - 1;
+        double scale = to_double(top) / (most - least);
+        if (!is_finite(most - least) || !is_finite(scale) || scale == 0.0) {
+            return -1;
+        }
+        for (int at = start; at < end; at++) {
+            // Rounding never puts two values the wrong way around.
+            keys[at] = min(top, to_int((values[rows[at]] - least) * scale));
+        }
+        return top;
+    }
+
+    // The keys are 4 of the bytes.
+    private function textKeys(int start, int end, string[] values, int from): int {
+        int[] rows = this->given;
+        int[] keys = this->keys;
+        bool more = false;
+        int least = 0;
+        int most = 0;
+        for (int at = start; at < end; at++) {
+            byte[] bytes = string_to_bytes(values[rows[at]]);
+            int size = len(bytes);
+            int key = 0;
+            if (size >= from + 4) {
+                key = to_int(bytes[from]) << 24 | to_int(bytes[from + 1]) << 16 | to_int(bytes[from + 2]) << 8
+                    | to_int(bytes[from + 3]);
+                more = more || size > from + 4;
+            } else {
+                // Text has no zero bytes, so a shorter one goes first.
+                for (int next = from; next < from + 4; next++) {
+                    key = key << 8 | (next < size ? to_int(bytes[next]) : 0);
+                }
+            }
+            keys[at] = key;
+            if (at == start || key < least) {
+                least = key;
+            }
+            if (at == start || key > most) {
+                most = key;
+            }
+        }
+        this->exact = !more;
+        for (int at = start; at < end; at++) {
+            keys[at] -= least;
+        }
+        return most - least;
+    }
+
+    // How many bytes all the texts start with, given that it's at least
+    // `known`.
+    private function alike(int start, int end, string[] values, int known): int {
+        int[] rows = this->given;
+        string text = values[rows[start]];
+        byte[] first = string_to_bytes(text);
+        int same = len(first);
+        for (int at = start + 1; at < end && same > known; at++) {
+            if (values[rows[at]] == text) {
+                continue;
+            }
+            byte[] bytes = string_to_bytes(values[rows[at]]);
+            same = min(same, len(bytes));
+            int next = known;
+            while (next < same && bytes[next] == first[next]) {
+                next++;
+            }
+            same = next;
+        }
+        return max(same, known);
+    }
+
+    // Sorts by the keys, starting from their last bits.
+    private function byKeys(int start, int end, int top): void {
+        int[] rows = this->given;
+        int[] keys = this->keys;
+        int[] toRows = this->otherRows;
+        int[] toKeys = this->otherKeys;
+        bool moved = false;
+        for (int shift = 0; top >> shift > 0; shift += 11) {
+            int[] next = new int[2049];
+            for (int at = start; at < end; at++) {
+                next[(keys[at] >> shift & 2047) + 1]++;
+            }
+            next[0] = start;
+            for (int digit = 1; digit < 2048; digit++) {
+                next[digit] += next[digit - 1];
+            }
+            for (int at = start; at < end; at++) {
+                int key = keys[at];
+                int digit = key >> shift & 2047;
+                int to = next[digit];
+                next[digit] = to + 1;
+                toKeys[to] = key;
+                toRows[to] = rows[at];
+            }
+            int[] swap = rows;
+            rows = toRows;
+            toRows = swap;
+            swap = keys;
+            keys = toKeys;
+            toKeys = swap;
+            moved = !moved;
+        }
+        if (moved) {
+            // They ended up in the other arrays.
+            for (int at = start; at < end; at++) {
+                toRows[at] = rows[at];
+                toKeys[at] = keys[at];
+            }
+        }
     }
 }
 

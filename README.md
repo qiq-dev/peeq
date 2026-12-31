@@ -238,8 +238,8 @@ Window functions are where DuckDB is furthest ahead. On another CSV file with 5 
 | --- | ---: | ---: |
 | Count the rows above the average (a query as a value) | 0.30 s | 0.39 s |
 | Count the rows whose user is `IN` another file's | 0.18 s | 0.24 s |
-| Average of each row and the 6 before it | 1.31 s | 0.43 s |
-| The top 3 rows of each of 8 groups | 5.90 s | 0.69 s |
+| Average of each row and the 6 before it | 1.33 s | 0.41 s |
+| The top 3 rows of each of 8 groups | 2.05 s | 0.72 s |
 
 On a Parquet file with the first CSV file's 5 million rows (51 MB, written by pyarrow with Snappy):
 

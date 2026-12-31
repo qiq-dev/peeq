@@ -125,6 +125,17 @@ private function window_column(WindowCall call, Batch rows): Column {
     return result;
 }
 
+// Whether a function depends on which rows are equal in the order.
+private function needs_equals(WindowCall call): bool {
+    if (in_array(["rank", "dense_rank", "percent_rank", "cume_dist"], call->name)) {
+        return true;
+    }
+    if (in_array(["row_number", "ntile", "lag", "lead"], call->name) || call->frame->rows) {
+        return false;
+    }
+    return call->frame->start == Bound::Current || call->frame->end == Bound::Current;
+}
+
 // Works out a window function for one partition's rows, which are in order.
 private final class Partition {
     private int size;
@@ -137,6 +148,11 @@ private final class Partition {
         private Column result) {
         int size = len(rows);
         this->size = size;
+        this->firsts = [];
+        this->lasts = [];
+        if (!needs_equals(call)) {
+            return;
+        }
         this->firsts = new int[size];
         this->lasts = new int[size];
         int first = 0;

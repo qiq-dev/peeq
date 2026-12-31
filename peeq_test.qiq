@@ -7,9 +7,11 @@ import Snappy from "./snappy";
 import decompress from "./compression";
 import ParquetReader from "./parquet";
 import Field from "./reader";
-import Batch, Type from "./column";
+import Sorter, all_rows from "./sort";
+import Batch, Column, Type from "./column";
 import temp_file, file_exists, file_put_contents, file_put_bytes, file_get_contents, file_get_bytes,
     unlink from "std/file";
+import abs from "std/math";
 import gzencode from "std/compress";
 
 function users(): string {
@@ -619,6 +621,68 @@ function test_window_functions(Test t): void {
     contains(t, error_of(fn() => on(staff(), "select rank() over w from @ window w as (order by id)")),
         "WINDOW isn't supported");
     contains(t, error_of(fn() => on(staff(), "select upper(dept) over () from @")), "there's no window function UPPER");
+}
+
+function test_sorting(Test t): void {
+    // Many rows are sorted in another way than a few are, so the two should
+    // agree. Each kind of value has its own difficulties.
+    int size = 6000;
+    Column[] columns = [];
+    foreach (["int", "wide", "double", "steep", "text", "url", "few"] as kind) {
+        bool isDouble = kind == "double" || kind == "steep";
+        Column column = new Column(isDouble ? Type::Double : in_array(["text", "url", "few"],
+            kind) ? Type::Text : Type::Int);
+        column->size = size;
+        for (int row = 0; row < size; row++) {
+            int random = (row * 7919 + 13) * 104729 % 1000003;
+            switch (kind) {
+                case "int":
+                    column->ints[] = random % 700 - 350;
+                case "wide":
+                    column->ints[] = (random - 500000) * 18000000000000 + (random % 2 == 0 ? row % 3 : 0);
+                case "double":
+                    column->doubles[] = to_double(random % 2500 - 1000) / 8.0;
+                case "steep":
+                    column->doubles[] = (random % 2 == 0 ? 1.0 : -1.0) * ten_to(random % 600 - 300);
+                case "text":
+                    column->texts[] = array_repeat_text("é", random % 5) + to_string(random % 90);
+                case "url":
+                    column->texts[] = "https://example.com/"
+                        + (random % 3 == 0 ? "" : "page/" + to_string(random % 400));
+                default:
+                    column->texts[] = ["", "a", "Paris", "Parisian", "Rome"][random % 5];
+            }
+            if (kind != "wide") {
+                column->nulls[] = random % 11 == 0;
+            }
+        }
+        columns[] = column;
+    }
+    foreach (columns as first => a) {
+        foreach (columns as second => b) {
+            Sorter sorter = new Sorter([a, b], [second % 2 == 0, first % 2 == 0], [first % 3 == 0, second % 3 == 0]);
+            t->equal(sorter->sort(all_rows(size)) == sorter->byComparing(all_rows(size), 0), true);
+        }
+    }
+    Column ends = new Column(Type::Int);
+    for (int row = 0; row < 300; row++) {
+        ends->ints[] = [9223372036854775807, -9223372036854775807 - 1, 0, -1][row % 4];
+    }
+    ends->size = 300;
+    Sorter sorter = new Sorter([ends], [false], [false]);
+    t->equal(sorter->sort(all_rows(300)) == sorter->byComparing(all_rows(300), 0), true);
+}
+
+private function ten_to(int power): double {
+    double result = 1;
+    for (int count = 0; count < abs(power); count++) {
+        result = power < 0 ? result / 10.0 : result * 10.0;
+    }
+    return result;
+}
+
+private function array_repeat_text(string text, int count): string {
+    return implode(array_repeat(text, count), "");
 }
 
 function test_dates_in_parquet(Test t): void {
