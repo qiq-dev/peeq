@@ -1,0 +1,271 @@
+// What reading CSV and JSON have in common.
+import RecordException from "./errors";
+import Column, Type, Batch, common_type from "./column";
+import Window from "./window";
+
+// A column to read from a file: where it is (its position in a CSV file's
+// header, or the keys that lead to it in JSON), and the type its values have.
+class Field {
+    function __construct(public string name, public string[] path, public int position, public Type type) {}
+}
+
+// Thrown when a value doesn't fit the type its column was thought to have:
+// the query starts again with a wider one.
+private class MisfitException extends RuntimeException {
+    function __construct(public int field, public Type type) {
+        parent::__construct("a value doesn't fit its column's type");
+    }
+}
+
+// Thrown when SELECT * meets a JSON key that wasn't known about.
+private class NewKeyException extends RuntimeException {}
+
+// Reads the records that start in part of a file, some rows at a time.
+abstract class Reader {
+    const int ROWS = 2048;
+    // Past the end of any file.
+    const int END = 9223372036854775807;
+
+    // Where the next record is, once it has been looked for. When `next`
+    // has returned null, it's the first record that isn't this reader's.
+    public int position = 0;
+    // Where the first record was, whether or not it's this reader's. Set by
+    // the first call of `next`.
+    public int firstPosition = -1;
+    protected Column[] columns = [];
+    private int at = 0;
+    private bool done = false;
+
+    // Reads from the start of the window up to the first record at or after
+    // `end`.
+    function __construct(protected Window window, protected Field[] fields, private int end) {}
+
+    // Moves from data[at] to the start of the next record, or to the end of
+    // the data.
+    abstract protected function skipToRecord(byte[] data, int at): int;
+
+    // Reads the record at data[at] into a row of the columns, and returns
+    // where it ends, or -1 if there's more of it to read.
+    abstract protected function record(byte[] data, int at, int row): int;
+
+    // What's wrong when the last record is cut short.
+    abstract protected function unfinished(): string;
+
+    // Called when the data has moved.
+    protected function moved(): void {}
+
+    // The next rows, or null at the end.
+    function next(): ?Batch {
+        if (this->done) {
+            return null;
+        }
+        this->columns = array_map(this->fields, fn(Field field) => Column::sized(field->type, Reader::ROWS));
+        foreach (this->columns as column) {
+            // Every value is null until it's read.
+            column->nulls = array_repeat(true, Reader::ROWS);
+        }
+        int row = 0;
+        while (row < Reader::ROWS && this->findRecord()) {
+            int next = this->record(this->window->data, this->at, row);
+            if (next < 0) {
+                if (this->window->ended) {
+                    throw new RecordException(this->unfinished(), this->position);
+                }
+                this->load();
+                continue;
+            }
+            this->at = next;
+            row++;
+        }
+        if (row == 0) {
+            return null;
+        }
+        foreach (this->columns as column) {
+            column->size = row;
+            drop_nulls(column);
+        }
+        return new Batch(this->columns, row);
+    }
+
+    // Moves to the next record. False if there are no more.
+    private function findRecord(): bool {
+        while (true) {
+            this->at = this->skipToRecord(this->window->data, this->at);
+            if (this->at < len(this->window->data)) {
+                this->position = this->window->base + this->at;
+                break;
+            }
+            if (this->window->ended) {
+                this->position = Reader::END;
+                break;
+            }
+            this->load();
+        }
+        if (this->firstPosition < 0) {
+            this->firstPosition = this->position;
+        }
+        this->done = this->position >= this->end;
+        return !this->done;
+    }
+
+    private function load(): void {
+        this->window->more(this->at);
+        this->at = 0;
+        this->moved();
+    }
+
+    protected function misfit(int field, Type found): void {
+        throw new MisfitException(field, common_type(this->fields[field]->type, found));
+    }
+}
+
+private function drop_nulls(Column column): void {
+    for (int row = 0; row < column->size; row++) {
+        if (column->nulls[row]) {
+            return;
+        }
+    }
+    column->nulls = [];
+}
+
+// data[from:to] as text. Bytes that aren't UTF-8 are taken to be Latin-1,
+// which older spreadsheets write.
+function text_of(byte[] data, int from, int to): string {
+    byte[] bytes = data[from:to];
+    try {
+        return bytes_to_string(bytes);
+    } catch (InvalidUtf8Exception e) {
+        string[] characters = array_map(bytes, fn(byte b) => to_string(chr(to_int(b))));
+        return implode(characters, "");
+    }
+}
+
+// The type of an unquoted value: Text if it isn't a number, true, or false.
+// A number written with extra zeros or a plus sign, such as 007, is text, as
+// it's likely to be a code.
+function type_of(byte[] data, int from, int to): Type {
+    int length = to - from;
+    if (length == 4 && data[from] == 116 && data[from + 1] == 114 && data[from + 2] == 117 && data[from + 3] == 101) {
+        return Type::Bool;
+    }
+    if (length == 5 && data[from] == 102 && data[from + 1] == 97 && data[from + 2] == 108 && data[from + 3] == 115
+        && data[from + 4] == 101) {
+        return Type::Bool;
+    }
+    int at = from;
+    if (at < to && data[at] == 45) {
+        at++;
+    }
+    int digits = at;
+    while (at < to && data[at] >= 48 && data[at] <= 57) {
+        at++;
+    }
+    int whole = at - digits;
+    if (whole == 0 && !(at + 1 < to && data[at] == 46)) {
+        return Type::Text;
+    }
+    if (whole > 1 && data[digits] == 48) {
+        return Type::Text;
+    }
+    if (at == to) {
+        if (whole == 1 && data[digits] == 48 && digits > from) {
+            // -0 is only a double.
+            return Type::Double;
+        }
+        return whole < 19 || (whole == 19 && fits_int(text_of(data, from, to))) ? Type::Int : Type::Text;
+    }
+    if (data[at] == 46) {
+        at++;
+        int start = at;
+        while (at < to && data[at] >= 48 && data[at] <= 57) {
+            at++;
+        }
+        if (at == start) {
+            return Type::Text;
+        }
+    }
+    if (at < to && (data[at] == 101 || data[at] == 69)) {
+        at++;
+        if (at < to && (data[at] == 45 || data[at] == 43)) {
+            at++;
+        }
+        int start = at;
+        while (at < to && data[at] >= 48 && data[at] <= 57) {
+            at++;
+        }
+        if (at == start) {
+            return Type::Text;
+        }
+    }
+    return at == to ? Type::Double : Type::Text;
+}
+
+private function fits_int(string text): bool {
+    try {
+        to_int(text);
+        return true;
+    } catch (Exception e) {
+        return false;
+    }
+}
+
+// The int at data[from:to], which type_of has found to be one or which has
+// up to 18 digits.
+function int_of(byte[] data, int from, int to): int {
+    bool negative = data[from] == 45;
+    int value = 0;
+    // Counting down, as the smallest int has no positive counterpart.
+    for (int at = negative ? from + 1 : from; at < to; at++) {
+        value = value * 10 - (to_int(data[at]) - 48);
+    }
+    return negative ? value : -value;
+}
+
+// The double at data[from:to], which type_of has found to be a number.
+function double_of(byte[] data, int from, int to): double {
+    int at = data[from] == 45 ? from + 1 : from;
+    int digits = 0;
+    int value = 0;
+    int places = 0;
+    bool point = false;
+    while (at < to) {
+        byte b = data[at];
+        if (b == 46) {
+            point = true;
+        } else if (b >= 48 && b <= 57) {
+            value = value * 10 + to_int(b) - 48;
+            digits++;
+            if (point) {
+                places++;
+            }
+        } else {
+            break;
+        }
+        at++;
+    }
+    // Up to 15 digits and a power of ten up to 10^22 are exact as doubles, so
+    // dividing them rounds once, correctly. The rest is for the library.
+    if (at == to && digits <= 15) {
+        double magnitude = to_double(value) / power_of_ten(places);
+        return data[from] == 45 ? -magnitude : magnitude;
+    }
+    return to_double(text_of(data, from, to));
+}
+
+private function power_of_ten(int places): double {
+    switch (places) {
+        case 0: return 1;
+        case 1: return 10;
+        case 2: return 100;
+        case 3: return 1000;
+        case 4: return 10000;
+        case 5: return 100000;
+        case 6: return 1000000;
+        default:
+            double power = 10000000;
+            for (int place = 7; place < places; place++) {
+                power *= 10.0;
+            }
+            return power;
+    }
+}

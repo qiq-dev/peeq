@@ -1,0 +1,599 @@
+// Turns a parsed query into a plan: finds the columns its names mean, checks
+// the types, and splits up GROUP BY queries into what's done for each row
+// and what's done for each group.
+import QueryException from "./errors";
+import Column, Type, Batch, common_type from "./column";
+import Select, Item, Order, Expr, Value from "./syntax";
+import Source from "./source";
+import Field from "./reader";
+import Aggregate, Accumulator, Groups from "./groups";
+import Node, SlotNode, ConstantNode, ArithmeticNode, CompareNode, LogicNode, NotNode, IsNullNode, OneOfNode, LikeNode,
+    WhenNode, CoalesceNode, CastNode, FunctionNode from "./nodes";
+
+// Thrown for a name that no column has.
+private class UnknownColumnException extends QueryException {}
+
+// An aggregate function to work out, and what of: null for COUNT(*).
+class AggregateCall {
+    function __construct(public Aggregate kind, public ?Node value, public Type type) {}
+}
+
+class Plan {
+    // The columns to read.
+    public Field[] fields = [];
+    // Whether they're all of the file's, for SELECT *.
+    public bool every = false;
+    public ?Node where = null;
+    // For a query with groups: what to group by, and what to work out for
+    // each group. `having`, `outputs`, and `orders` are then worked out from
+    // those, or else from the file's rows.
+    public bool grouped = false;
+    public Node[] keys = [];
+    public AggregateCall[] aggregates = [];
+    public ?Node having = null;
+    public Node[] outputs = [];
+    public string[] names = [];
+    public Node[] orders = [];
+    public bool[] descending = [];
+    public bool[] nullsFirst = [];
+    public int limit = -1;
+    public int offset = 0;
+
+    function groups(): Groups {
+        return new Groups(array_map(this->keys, fn(Node key) => key->type),
+            array_map(this->aggregates, fn(AggregateCall call) => new Accumulator(call->kind, call->type)));
+    }
+
+    // The types of the results' columns, and then of what they're ordered
+    // by.
+    function resultTypes(): Type[] {
+        Type[] types = array_map(this->outputs, fn(Node node) => node->type);
+        foreach (this->orders as order) {
+            types[] = order->type;
+        }
+        return types;
+    }
+}
+
+function make_plan(Select select, Source source): Plan {
+    return new Planner(select, source)->plan();
+}
+
+private final class Planner {
+    private Plan plan;
+    // What the slots of the expressions being compiled hold.
+    private Type[] types = [];
+    private Expr[] keys = [];
+    private Expr[] calls = [];
+
+    function __construct(private Select select, private Source source) {
+        this->plan = new Plan();
+    }
+
+    function plan(): Plan {
+        Plan plan = this->plan;
+        Select select = this->select;
+        Item[] items = [];
+        foreach (select->items as item) {
+            if (item->isStar()) {
+                plan->every = true;
+                foreach (this->source->columns() as field) {
+                    items[] = new Item(Expr::Slot(this->slot(field)), field->name, false);
+                }
+            } else {
+                items[] = new Item(this->bind(item->value), this->heading(item), item->named);
+            }
+        }
+        ?Expr where = select->where;
+        if (where != null) {
+            where = this->bind(where);
+            this->refuseAggregates(where, "WHERE", "; use HAVING");
+        }
+        foreach (select->groupBy as key) {
+            Expr bound = this->bindOutput(key, items, "GROUP BY");
+            this->refuseAggregates(bound, "GROUP BY", "");
+            this->keys[] = bound;
+        }
+        ?Expr having = select->having;
+        if (having != null) {
+            having = this->bind(having);
+        }
+        Order[] orders = [];
+        foreach (select->orderBy as order) {
+            orders[] = new Order(this->bindOutput(order->value, items, "ORDER BY"), order->descending,
+                order->nullsFirst);
+        }
+
+        this->types = array_map(plan->fields, fn(Field field) => field->type);
+        if (where != null) {
+            plan->where = this->condition(where, "WHERE");
+        }
+        plan->grouped = len(this->keys) > 0 || having != null
+            || array_any(items, fn(Item item) => has_aggregate(item->value))
+            || array_any(orders, fn(Order order) => has_aggregate(order->value));
+        if (select->distinct) {
+            if (plan->grouped) {
+                throw new QueryException("SELECT DISTINCT with GROUP BY or aggregates isn't supported yet");
+            }
+            // The different rows are the groups of rows that are the same.
+            plan->grouped = true;
+            this->keys = array_map(items, fn(Item item) => item->value);
+        }
+        if (plan->grouped) {
+            this->group(items, having, orders);
+        } else {
+            plan->outputs = array_map(items, fn(Item item) => this->compile(item->value));
+            plan->orders = array_map(orders, fn(Order order) => this->compile(order->value));
+        }
+        plan->names = unique_names(array_map(items, fn(Item item) => item->name));
+        plan->descending = array_map(orders, fn(Order order) => order->descending);
+        plan->nullsFirst = array_map(orders, fn(Order order) => order->nullsFirst);
+        plan->limit = select->limit;
+        plan->offset = select->offset;
+        return plan;
+    }
+
+    private function group(Item[] items, ?Expr having, Order[] orders): void {
+        Plan plan = this->plan;
+        plan->keys = array_map(this->keys, fn(Expr key) => this->compile(key));
+        Expr[] outputs = array_map(items, fn(Item item) => this->perGroup(item->value));
+        ?Expr condition = having == null ? null : this->perGroup(having);
+        Expr[] order = array_map(orders, fn(Order order) => this->perGroup(order->value));
+        // From here on, slots are the keys and then the aggregates.
+        this->types = array_map(plan->keys, fn(Node key) => key->type);
+        foreach (plan->aggregates as call) {
+            this->types[] = Accumulator::resultType(call->kind, call->type);
+        }
+        plan->outputs = array_map(outputs, fn(Expr output) => this->compile(output));
+        plan->having = condition == null ? null : this->condition(condition, "HAVING");
+        plan->orders = array_map(order, fn(Expr value) => this->compile(value));
+    }
+
+    // An expression over a file's columns, as one over a group's keys and
+    // aggregates.
+    private function perGroup(Expr value): Expr {
+        foreach (this->keys as index => key) {
+            if (value == key) {
+                return Expr::Slot(index);
+            }
+        }
+        if (value instanceof Expr::Call(name, arguments, distinct) && is_aggregate(name)) {
+            foreach (this->calls as index => call) {
+                if (call == value) {
+                    return Expr::Slot(len(this->keys) + index);
+                }
+            }
+            this->calls[] = value;
+            this->plan->aggregates[] = this->aggregate(name, arguments, distinct);
+            return Expr::Slot(len(this->keys) + len(this->calls) - 1);
+        }
+        if (value instanceof Expr::Slot(index)) {
+            string name = this->plan->fields[index]->name;
+            throw new QueryException(this->select->distinct
+                ? name + " can't be in ORDER BY, as it isn't one of the things SELECT DISTINCT selects"
+                : name
+                + " has many values in each group: add it to GROUP BY, or use a function such as MIN(" + name + ")");
+        }
+        return value->rebuild(fn(Expr part) => this->perGroup(part));
+    }
+
+    private function aggregate(string name, Expr[] arguments, bool distinct): AggregateCall {
+        if (len(arguments) != 1) {
+            throw new QueryException(strtoupper(name) + " takes one argument");
+        }
+        if (arguments[0] instanceof Expr::Star) {
+            if (name != "count") {
+                throw new QueryException(strtoupper(name) + "(*) doesn't make sense: name a column");
+            }
+            return new AggregateCall(Aggregate::Rows, null, Type::Int);
+        }
+        this->refuseAggregates(arguments[0], strtoupper(name), "");
+        if (distinct && name != "count" && name != "min" && name != "max") {
+            throw new QueryException("DISTINCT is only supported in COUNT");
+        }
+        Node value = this->compile(arguments[0]);
+        switch (name) {
+            case "count":
+                return new AggregateCall(distinct ? Aggregate::CountDistinct : Aggregate::Count, value, value->type);
+            case "min":
+                return new AggregateCall(Aggregate::Min, value, value->type);
+            case "max":
+                return new AggregateCall(Aggregate::Max, value, value->type);
+            default:
+        }
+        if (value->type == Type::Null) {
+            value = convert(value, Type::Int);
+        }
+        if (!value->type->isNumber()) {
+            throw new QueryException(strtoupper(name) + " needs numbers, not " + value->type->value);
+        }
+        return new AggregateCall(name == "sum" ? Aggregate::Sum : Aggregate::Average, value, value->type);
+    }
+
+    private function refuseAggregates(Expr value, string clause, string advice): void {
+        if (has_aggregate(value)) {
+            throw new QueryException("an aggregate such as COUNT can't be inside " + clause + advice);
+        }
+    }
+
+    // Finds the columns that names mean.
+    private function bind(Expr value): Expr {
+        if (value instanceof Expr::Name(parts)) {
+            ?Field field = null;
+            if (this->isAlias(parts)) {
+                field = this->source->find(parts[1:]);
+            }
+            if (field == null) {
+                field = this->source->find(parts);
+            }
+            if (field == null) {
+                throw new UnknownColumnException(this->unknown(implode(parts, ".")));
+            }
+            return Expr::Slot(this->slot(field));
+        }
+        return value->rebuild(fn(Expr part) => this->bind(part));
+    }
+
+    // users.name is headed name, where users is the file's alias.
+    private function heading(Item item): string {
+        if (!item->named && item->value instanceof Expr::Name(parts)) {
+            if (this->isAlias(parts) && this->source->find(parts[1:]) != null) {
+                return implode(parts[1:], ".");
+            }
+        }
+        return item->name;
+    }
+
+    private function isAlias(string[] parts): bool {
+        return len(parts) > 1 && this->select->alias != "" && strtolower(parts[0]) == strtolower(this->select->alias);
+    }
+
+    private function unknown(string name): string {
+        string[] names = array_map(this->source->columns(), fn(Field field) => field->name);
+        string more = len(names) > 20 ? ", ..." : "";
+        return this->source->name + " has no column '" + name + "'; "
+            + (len(names) == 0 ? "it has no columns" : "its columns are: " + implode(names[:20], ", ") + more);
+    }
+
+    // As bind, but the value may also be the alias of something that's
+    // selected, or its position, from 1.
+    private function bindOutput(Expr value, Item[] items, string clause): Expr {
+        if (value instanceof Expr::Name(parts) && len(parts) == 1) {
+            // GROUP BY prefers a column to an alias, as SQL has it.
+            if (clause != "GROUP BY" || this->source->find(parts) == null) {
+                foreach (items as item) {
+                    if (item->named && strtolower(item->name) == strtolower(parts[0])) {
+                        return item->value;
+                    }
+                }
+            }
+        }
+        if (value instanceof Expr::Literal(literal) && literal instanceof Value::Int(position)) {
+            if (position < 1 || position > len(items)) {
+                throw new QueryException(f"{clause} {position}: the query selects {len(items)} thing(s)");
+            }
+            return items[position - 1]->value;
+        }
+        return this->bind(value);
+    }
+
+    // The position of a column among those to read.
+    private function slot(Field field): int {
+        foreach (this->plan->fields as index => known) {
+            if (known->path == field->path && known->position == field->position) {
+                return index;
+            }
+        }
+        this->plan->fields[] = field;
+        return len(this->plan->fields) - 1;
+    }
+
+    private function condition(Expr value, string clause): Node {
+        Node node = this->compile(value);
+        if (node->type == Type::Null) {
+            return convert(node, Type::Bool);
+        }
+        if (node->type != Type::Bool) {
+            throw new QueryException(clause + " needs a condition, such as a comparison, not " + a_type(node->type));
+        }
+        return node;
+    }
+
+    private function compile(Expr value): Node {
+        Node node = match (value) {
+            Expr::Literal(literal) => constant(literal),
+            Expr::Slot(index) => new SlotNode(this->types[index], index),
+            Expr::Unary(op, operand) => this->unary(op, this->compile(operand)),
+            Expr::Binary(op, left, right) => this->binary(op, this->compile(left), this->compile(right)),
+            Expr::Call(name, arguments, distinct) => this->call(name, arguments),
+            Expr::When(conditions, results, otherwise) => this->when(conditions, results, otherwise),
+            Expr::Cast(operand, type) => convert(this->compile(operand), type),
+            Expr::OneOf(operand, values) => this->oneOf(operand, values),
+            default => misplaced_star(),
+        };
+        return node;
+    }
+
+    private function unary(string op, Node operand): Node {
+        if (op == "is null") {
+            return new IsNullNode(operand);
+        }
+        if (op == "not") {
+            return new NotNode(boolean(operand, "NOT"));
+        }
+        if (operand->type == Type::Null) {
+            return operand;
+        }
+        if (!operand->type->isNumber()) {
+            throw new QueryException("- needs a number, not " + a_type(operand->type));
+        }
+        return new FunctionNode(operand->type, "-", [operand]);
+    }
+
+    private function binary(string op, Node left, Node right): Node {
+        switch (op) {
+            case "and", "or":
+                return new LogicNode(op == "and", boolean(left, strtoupper(op)), boolean(right, strtoupper(op)));
+            case "||":
+                return new FunctionNode(Type::Text, "||", [left, right]);
+            case "like", "ilike":
+                return new LikeNode(text(left, strtoupper(op)), text(right, strtoupper(op)), op == "ilike");
+            case "=", "<>", "<", "<=", ">", ">=":
+                Type type = comparable(left, right, op);
+                return new CompareNode(op, convert(left, type), convert(right, type));
+            default:
+        }
+        foreach ([left, right] as side) {
+            if (!side->type->isNumber() && side->type != Type::Null) {
+                throw new QueryException(op + " needs numbers, not " + a_type(side->type)
+                    + (op == "+" && side->type == Type::Text ? "; use || to join text" : ""));
+            }
+        }
+        // 1 / 2 is 0.5.
+        Type type = op == "/" ? Type::Double : common_type(left->type, right->type);
+        if (type == Type::Null) {
+            type = Type::Int;
+        }
+        return new ArithmeticNode(type, op, convert(left, type), convert(right, type));
+    }
+
+    private function when(Expr[] conditions, Expr[] results, ?Expr otherwise): Node {
+        Node[] values = array_map(results, fn(Expr result) => this->compile(result));
+        values[] = otherwise == null ? constant(Value::Null) : this->compile(otherwise);
+        Type type = same_type(values, "CASE");
+        return new WhenNode(type,
+            array_map(conditions, fn(Expr condition) => boolean(this->compile(condition), "WHEN")),
+            array_map(values, fn(Node value) => convert(value, type)));
+    }
+
+    private function oneOf(Expr operand, Expr[] values): Node {
+        Node left = this->compile(operand);
+        Node[] nodes = array_map(values, fn(Expr value) => this->compile(value));
+        Type type = left->type;
+        foreach (nodes as node) {
+            Type both = comparable(left, node, "IN");
+            type = common_type(type, both);
+        }
+        left = convert(left, type);
+        Column[] constants = [];
+        ?Node any = null;
+        foreach (nodes as node) {
+            Node value = convert(node, type);
+            if (value instanceof ConstantNode known) {
+                constants[] = known->value;
+            } else {
+                Node same = new CompareNode("=", left, value);
+                any = any == null ? same : new LogicNode(false, any, same);
+            }
+        }
+        Node found = new OneOfNode(left, constants);
+        return any == null ? found : new LogicNode(false, found, any);
+    }
+
+    private function call(string name, Expr[] parts): Node {
+        if (is_aggregate(name)) {
+            throw new QueryException("an aggregate such as COUNT can't be inside another");
+        }
+        Node[] arguments = array_map(parts, fn(Expr part) => this->compile(part));
+        string title = strtoupper(name);
+        switch (name) {
+            case "coalesce", "ifnull":
+                count_arguments(title, arguments, 1, 1000);
+                Type type = same_type(arguments, title);
+                return new CoalesceNode(type, array_map(arguments, fn(Node argument) => convert(argument, type)));
+            case "nullif":
+                count_arguments(title, arguments, 2, 2);
+                Node same = this->binary("=", arguments[0], arguments[1]);
+                return new WhenNode(arguments[0]->type, [same],
+                    [convert(constant(Value::Null), arguments[0]->type), arguments[0]]);
+            case "concat":
+                count_arguments(title, arguments, 1, 1000);
+                // Unlike ||, it leaves out nulls.
+                Node joined = constant(Value::Text(""));
+                foreach (arguments as argument) {
+                    Node filled = new CoalesceNode(Type::Text,
+                        [convert(argument, Type::Text), constant(Value::Text(""))]);
+                    joined = new FunctionNode(Type::Text, "||", [joined, filled]);
+                }
+                return joined;
+            case "lower", "upper", "trim", "length":
+                count_arguments(title, arguments, 1, 1);
+                return new FunctionNode(name == "length" ? Type::Int : Type::Text, name, [text(arguments[0], title)]);
+            case "replace":
+                count_arguments(title, arguments, 3, 3);
+                return new FunctionNode(Type::Text, name,
+                    array_map(arguments, fn(Node argument) => text(argument, title)));
+            case "regexp_matches":
+                count_arguments(title, arguments, 2, 2);
+                return new FunctionNode(Type::Bool, name,
+                    array_map(arguments, fn(Node argument) => text(argument, title)));
+            case "substr", "substring":
+                count_arguments(title, arguments, 2, 3);
+                Node[] all = [text(arguments[0], title)];
+                foreach (arguments[1:] as argument) {
+                    all[] = whole(argument, title);
+                }
+                return new FunctionNode(Type::Text, "substr", all);
+            case "abs":
+                count_arguments(title, arguments, 1, 1);
+                return new FunctionNode(number(arguments[0], title)->type, name, [number(arguments[0], title)]);
+            case "floor", "ceil", "ceiling", "round":
+                count_arguments(title, arguments, 1, name == "round" ? 2 : 1);
+                Node first = number(arguments[0], title);
+                if (first->type == Type::Int && len(arguments) == 1) {
+                    return first;
+                }
+                Node[] all = [convert(first, Type::Double)];
+                foreach (arguments[1:] as argument) {
+                    all[] = whole(argument, title);
+                }
+                Node rounded = new FunctionNode(Type::Double, name == "ceiling" ? "ceil" : name, all);
+                // Rounding an int to tens or hundreds gives an int.
+                return first->type == Type::Int ? convert(rounded, Type::Int) : rounded;
+            default:
+                throw new QueryException("there's no function " + title);
+        }
+    }
+}
+
+private function misplaced_star(): Node {
+    throw new QueryException("* can only be selected on its own, or counted with COUNT(*)");
+}
+
+private function is_aggregate(string name): bool {
+    return in_array(["count", "sum", "avg", "min", "max"], name);
+}
+
+private function has_aggregate(Expr value): bool {
+    if (value instanceof Expr::Call(name, _, _) && is_aggregate(name)) {
+        return true;
+    }
+    bool[] found = [false];
+    value->rebuild(function(Expr part): Expr {
+        if (has_aggregate(part)) {
+            found[0] = true;
+        }
+        return part;
+    });
+    return found[0];
+}
+
+private function constant(Value value): Node {
+    Column column = match (value) {
+        Value::Null => Column::allNull(Type::Null),
+        Value::Bool(given) => Column::sized(Type::Bool, 1),
+        Value::Int(given) => Column::sized(Type::Int, 1),
+        Value::Double(given) => Column::sized(Type::Double, 1),
+        Value::Text(given) => Column::sized(Type::Text, 1),
+    };
+    column->constant = true;
+    if (value instanceof Value::Bool(given)) {
+        column->ints[0] = given ? 1 : 0;
+    } else if (value instanceof Value::Int(given)) {
+        column->ints[0] = given;
+    } else if (value instanceof Value::Double(given)) {
+        column->doubles[0] = given;
+    } else if (value instanceof Value::Text(given)) {
+        column->texts[0] = given;
+    }
+    return new ConstantNode(column);
+}
+
+private function convert(Node node, Type type): Node {
+    if (node->type == type) {
+        return node;
+    }
+    if (node->type == Type::Null) {
+        return new ConstantNode(Column::allNull(type));
+    }
+    Node cast = new CastNode(type, node);
+    return node instanceof ConstantNode ? new ConstantNode(cast->eval(new Batch([], 1))) : cast;
+}
+
+// The type to compare two values as.
+private function comparable(Node left, Node right, string op): Type {
+    Type a = left->type;
+    Type b = right->type;
+    if (a == Type::Null && b == Type::Null) {
+        return Type::Bool;
+    }
+    if (a != b && a != Type::Null && b != Type::Null && !(a->isNumber() && b->isNumber())
+        && !(a->isText() && b->isText())) {
+        Type other = a == Type::Text ? b : a;
+        string advice = (a == Type::Text || b == Type::Text) && other != Type::Json
+            ? (other == Type::Bool ? "; write true and false without quotes, or use CAST"
+                : "; put quotes around text and none around numbers, or use CAST"): "";
+        throw new QueryException(f"{op} can't compare {a->value} with {b->value}{advice}");
+    }
+    return common_type(a, b);
+}
+
+private function same_type(Node[] nodes, string where): Type {
+    Type type = Type::Null;
+    foreach (nodes as node) {
+        Type both = common_type(type, node->type);
+        if (both == Type::Text && !(type->isText() || type == Type::Null)
+            || both == Type::Text && !(node->type->isText() || node->type == Type::Null)) {
+            throw new QueryException(f"{where} has both {type->value} and {node->type->value} values; CAST them to the same type");
+        }
+        type = both;
+    }
+    return type;
+}
+
+private function a_type(Type type): string {
+    return type == Type::Int ? "an int" : type == Type::Text || type == Type::Json ? type->value : "a " + type->value;
+}
+
+private function boolean(Node node, string where): Node {
+    if (node->type != Type::Bool && node->type != Type::Null) {
+        throw new QueryException(where + " needs a condition, such as a comparison, not " + a_type(node->type));
+    }
+    return convert(node, Type::Bool);
+}
+
+private function text(Node node, string where): Node {
+    if (!node->type->isText() && node->type != Type::Null) {
+        throw new QueryException(where + " needs text, not " + a_type(node->type) + "; use CAST(... AS text)");
+    }
+    return convert(node, Type::Text);
+}
+
+private function number(Node node, string where): Node {
+    if (node->type == Type::Null) {
+        return convert(node, Type::Int);
+    }
+    if (!node->type->isNumber()) {
+        throw new QueryException(where + " needs a number, not " + a_type(node->type));
+    }
+    return node;
+}
+
+private function whole(Node node, string where): Node {
+    if (node->type != Type::Int && node->type != Type::Null) {
+        throw new QueryException(where + " needs an int there, not " + a_type(node->type));
+    }
+    return convert(node, Type::Int);
+}
+
+private function count_arguments(string name, Node[] arguments, int least, int most): void {
+    if (len(arguments) < least || len(arguments) > most) {
+        throw new QueryException(name + " takes "
+            + (least == most ? to_string(least) : most < 1000 ? f"{least} or {most}"
+                : f"at least {least}") + (most == 1 ? " argument" : " arguments"));
+    }
+}
+
+private function unique_names(string[] names): string[] {
+    map[string, bool] used = {};
+    string[] unique = [];
+    foreach (names as name) {
+        string next = name;
+        for (int number = 2; map_key_exists(used, next); number++) {
+            next = f"{name}_{number}";
+        }
+        used[next] = true;
+        unique[] = next;
+    }
+    return unique;
+}

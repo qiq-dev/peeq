@@ -1,0 +1,438 @@
+// Runs a plan, sharing the file among processes when it's large.
+import QueryException, RecordException from "./errors";
+import Column, Type, Batch from "./column";
+import Select from "./syntax";
+import Source, Piece from "./source";
+import Reader, MisfitException, NewKeyException from "./reader";
+import Plan, AggregateCall, make_plan, UnknownColumnException from "./planner";
+import Groups from "./groups";
+import Node from "./nodes";
+import Writer, Format from "./output";
+import File, unlink, temp_file, file_get_contents from "std/file";
+import parallel, Task, WorkerException from "std/async";
+import min from "std/math";
+
+// What came of reading one piece of the file.
+private class Part {
+    // Where its first record was, and the first one after it.
+    public int start = 0;
+    public int end = 0;
+    public Batch rows;
+    public ?Groups groups = null;
+    // The file its rows were written to, and how many there are.
+    public string path = "";
+    public int written = 0;
+    // What went wrong: "record" (at `position`), "query", "misfit" (`field`
+    // needs `type`), or "key" for a new JSON key.
+    public string failure = "";
+    public string message = "";
+    public int position = 0;
+    public int field = 0;
+    public Type type = Type::Null;
+
+    function __construct(Type[] types) {
+        this->rows = Batch::empty(types);
+    }
+}
+
+// The rows a query selects.
+class Answer {
+    function __construct(public string[] names, public Batch rows) {}
+}
+
+// Runs a query and returns its rows.
+function answer(Select select, Source source, int jobs): Answer {
+    while (true) {
+        Plan plan = plan_for(select, source);
+        ?(Part[]) parts = read_parts(plan, source, jobs, null);
+        if (parts != null) {
+            return new Answer(plan->names, finish(plan, parts));
+        }
+    }
+}
+
+// Runs a query and writes its rows to a file.
+function write_answer(Select select, Source source, int jobs, Format format, File output): int {
+    while (true) {
+        Plan plan = plan_for(select, source);
+        Writer writer = new Writer(format, plan->names);
+        if (plan->grouped || len(plan->orders) > 0 || plan->limit >= 0 || plan->offset > 0) {
+            ?(Part[]) parts = read_parts(plan, source, jobs, null);
+            if (parts == null) {
+                continue;
+            }
+            Batch rows = finish(plan, parts);
+            source->close();
+            output->write(writer->start());
+            for (int from = 0; from < rows->size; from += Reader::ROWS) {
+                string text = writer->rows(slice(rows, from, min(rows->size, from + Reader::ROWS)));
+                output->write(from == 0 ? text[writer->extra() :]: text);
+            }
+            output->write(writer->end(rows->size == 0));
+            return rows->size;
+        }
+        // Every row that's found is wanted, in the file's order. Each
+        // process writes its own to a file, so they needn't fit in memory,
+        // and if the query has to start again, nothing has been output yet.
+        ?(Part[]) parts = read_parts(plan, source, jobs, writer);
+        if (parts == null) {
+            continue;
+        }
+        // An open file can still be read once it's deleted. Doing that now
+        // leaves nothing behind if writing the output ends the program, as
+        // it does when it's piped to head.
+        File[] files = [];
+        try {
+            foreach (parts as part) {
+                files[] = File::open(part->path);
+            }
+        } finally {
+            remove_files(parts);
+        }
+        source->close();
+        try {
+            output->write(writer->start());
+            int written = 0;
+            foreach (parts as index => part) {
+                File file = files[index];
+                if (written == 0 && part->written > 0) {
+                    file->seek(writer->extra());
+                }
+                while (true) {
+                    byte[] data = file->read(1048576);
+                    if (len(data) == 0) {
+                        break;
+                    }
+                    output->writeBytes(data);
+                }
+                written += part->written;
+            }
+            output->write(writer->end(written == 0));
+            return written;
+        } finally {
+            foreach (files as file) {
+                file->close();
+            }
+        }
+    }
+}
+
+private function plan_for(Select select, Source source): Plan {
+    try {
+        return make_plan(select, source);
+    } catch (UnknownColumnException e) {
+        // A JSON key that the first records don't have.
+        if (source->lookFurther()) {
+            return make_plan(select, source);
+        }
+        throw e;
+    }
+}
+
+private function remove_files(Part[] parts): void {
+    foreach (parts as part) {
+        if (part->path != "") {
+            unlink(part->path);
+        }
+    }
+}
+
+private function slice(Batch rows, int from, int to): Batch {
+    int[] wanted = [];
+    for (int row = from; row < to; row++) {
+        wanted[] = row;
+    }
+    return rows->pick(wanted);
+}
+
+// Reads the whole file, in pieces. Returns null if a column turned out to
+// have a wider type than the source thought: it knows better now, and the
+// query has to be planned again.
+private function read_parts(Plan plan, Source source, int jobs, ?Writer writer): ?(Part[]) {
+    Piece[] pieces = source->pieces(jobs);
+    Task<Part>[] tasks = [];
+    if (len(pieces) > 1) {
+        foreach (pieces as piece) {
+            tasks[] = parallel(fn() => read_piece(plan, source, piece, writer));
+        }
+    }
+    Part[] parts = [];
+    bool finished = false;
+    try {
+        int rows = 0;
+        foreach (pieces as index => piece) {
+            Part part = len(tasks) == 0 ? read_piece(plan, source, piece, writer) : tasks[index]->await();
+            if (index > 0 && part->start != parts[index - 1]->end) {
+                // Its guess at where a record starts was wrong, as with a
+                // line break inside a CSV field: now it's known where.
+                remove_files([part]);
+                Piece right = new Piece(parts[index - 1]->end, piece->end, false);
+                part = parallel(fn() => read_piece(plan, source, right, writer))->await();
+            }
+            parts[] = part;
+            switch (part->failure) {
+                case "record":
+                    throw new QueryException(source->describe(part->message, part->position));
+                case "query":
+                    throw new QueryException(part->message);
+                case "misfit":
+                    source->widen(plan->fields[part->field], part->type);
+                    return null;
+                case "key":
+                    source->lookFurther();
+                    return null;
+                default:
+            }
+            rows += part->rows->size;
+            if (enough(plan) >= 0 && len(plan->orders) == 0 && rows >= enough(plan)) {
+                break;
+            }
+        }
+        finished = true;
+        return parts;
+    } catch (WorkerException e) {
+        throw new QueryException("a process failed: " + e->getMessage());
+    } finally {
+        stop(tasks, len(parts));
+        if (!finished) {
+            remove_files(parts);
+        }
+    }
+}
+
+// Stops the tasks from `first` on, and removes the files of any that had
+// finished.
+private function stop(Task<Part>[] tasks, int first): void {
+    for (int index = first; index < len(tasks); index++) {
+        tasks[index]->cancel();
+    }
+    for (int index = first; index < len(tasks); index++) {
+        try {
+            remove_files([tasks[index]->await()]);
+        } catch (RuntimeException e) {
+            // Cancelled, or failed as well.
+        }
+    }
+}
+
+// How many rows are enough to answer the query, or -1 if it needs them all.
+private function enough(Plan plan): int {
+    return plan->grouped
+        || plan->limit < 0 ? -1 : plan->limit > Reader::END - plan->offset ? -1 : plan->limit + plan->offset;
+}
+
+private function read_piece(Plan plan, Source source, Piece piece, ?Writer writer): Part {
+    Part part = new Part(plan->resultTypes());
+    ?File file = null;
+    try {
+        Reader reader = source->reader(piece, plan->fields, plan->every);
+        if (writer != null) {
+            part->path = temp_file("peeq-");
+            file = File::open(part->path, "w");
+        }
+        part->groups = plan->grouped ? plan->groups() : null;
+        ?Groups groups = part->groups;
+        int enough = enough(plan);
+        bool first = true;
+        while (enough != 0) {
+            ?Batch batch = reader->next();
+            if (first) {
+                part->start = reader->firstPosition;
+                first = false;
+            }
+            if (batch == null) {
+                break;
+            }
+            ?Node where = plan->where;
+            Batch rows = where == null ? batch : keep(batch, where);
+            if (rows->size == 0) {
+                continue;
+            }
+            if (groups != null) {
+                groups->add(array_map(plan->keys, fn(Node key) => key->eval(rows)),
+                    array_map(plan->aggregates,
+                        function(AggregateCall call): ?Column { return call->value?->eval(rows); }), rows->size);
+                continue;
+            }
+            Batch results = new Batch(array_map(plan->outputs, fn(Node node) => node->eval(rows)), rows->size);
+            foreach (plan->orders as order) {
+                results->columns[] = order->eval(rows);
+            }
+            if (writer != null) {
+                file?->write(writer->rows(results));
+                part->written += results->size;
+                continue;
+            }
+            part->rows->append(results);
+            if (enough > 0) {
+                if (len(plan->orders) == 0) {
+                    if (part->rows->size >= enough) {
+                        break;
+                    }
+                } else if (part->rows->size > 8192 && part->rows->size / 4 > enough) {
+                    // Only the first rows matter.
+                    part->rows = part->rows->pick(sorted(plan, part->rows)[:enough]);
+                }
+            }
+        }
+        part->end = reader->position;
+    } catch (RecordException e) {
+        part->failure = "record";
+        part->message = e->getMessage();
+        part->position = e->position;
+    } catch (MisfitException e) {
+        part->failure = "misfit";
+        part->field = e->field;
+        part->type = e->type;
+    } catch (NewKeyException e) {
+        part->failure = "key";
+    } catch (QueryException e) {
+        part->failure = "query";
+        part->message = e->getMessage();
+    } catch (IOException e) {
+        part->failure = "query";
+        part->message = e->getMessage();
+    } finally {
+        file?->close();
+    }
+    return part;
+}
+
+// The rows for which a condition is true.
+private function keep(Batch batch, Node condition): Batch {
+    Column holds = condition->eval(batch);
+    if (holds->constant) {
+        return holds->ints[0] == 1 && !holds->isNull(0) ? batch : new Batch(batch->columns, 0);
+    }
+    int[] rows = [];
+    int[] values = holds->ints;
+    if (len(holds->nulls) == 0) {
+        for (int row = 0; row < batch->size; row++) {
+            if (values[row] == 1) {
+                rows[] = row;
+            }
+        }
+    } else {
+        for (int row = 0; row < batch->size; row++) {
+            if (values[row] == 1 && !holds->nulls[row]) {
+                rows[] = row;
+            }
+        }
+    }
+    return len(rows) == batch->size ? batch : batch->pick(rows);
+}
+
+// Puts the pieces' results together: groups them, orders them, and keeps
+// the ones that LIMIT asks for.
+private function finish(Plan plan, Part[] parts): Batch {
+    Batch rows = parts[0]->rows;
+    ?Groups groups = parts[0]->groups;
+    if (groups != null) {
+        Groups all = groups;
+        if (len(parts) > 1) {
+            all = plan->groups();
+            foreach (parts as part) {
+                ?Groups theirs = part->groups;
+                if (theirs != null) {
+                    all->merge(theirs);
+                }
+            }
+        }
+        Batch found = all->finish();
+        ?Node having = plan->having;
+        if (having != null) {
+            found = keep(found, having);
+        }
+        Batch each = found;
+        rows = Batch::empty(plan->resultTypes());
+        rows->append(new Batch(array_map(array_merge_nodes(plan->outputs, plan->orders),
+            fn(Node node) => node->eval(each)),
+            each->size));
+    } else {
+        foreach (parts[1:] as part) {
+            rows->append(part->rows);
+        }
+    }
+
+    int from = min(plan->offset, rows->size);
+    int to = plan->limit < 0 || plan->limit > rows->size - from ? rows->size : from + plan->limit;
+    if (len(plan->orders) > 0) {
+        rows = rows->pick(sorted(plan, rows)[from:to]);
+    } else if (from > 0 || to < rows->size) {
+        rows = slice(rows, from, to);
+    }
+    // Without what they were ordered by.
+    return new Batch(rows->columns[:len(plan->outputs)], rows->size);
+}
+
+private function array_merge_nodes(Node[] first, Node[] second): Node[] {
+    Node[] all = first[:];
+    foreach (second as node) {
+        all[] = node;
+    }
+    return all;
+}
+
+// The numbers of the rows, in the order that ORDER BY asks for. Rows that
+// are equal stay in the order they're in.
+private function sorted(Plan plan, Batch rows): int[] {
+    int[] order = [];
+    for (int row = 0; row < rows->size; row++) {
+        order[] = row;
+    }
+    Column[] by = rows->columns[len(plan->outputs):];
+    bool[] descending = plan->descending;
+    bool[] nullsFirst = plan->nullsFirst;
+    int count = len(by);
+    return usort(order, function(int a, int b): int {
+        for (int index = 0; index < count; index++) {
+            int result = compare(by[index], a, b, descending[index], nullsFirst[index]);
+            if (result != 0) {
+                return result;
+            }
+        }
+        return a - b;
+    });
+}
+
+private function compare(Column column, int a, int b, bool descending, bool nullsFirst): int {
+    if (len(column->nulls) > 0 && (column->nulls[a] || column->nulls[b])) {
+        if (column->nulls[a] == column->nulls[b]) {
+            return 0;
+        }
+        return column->nulls[a] == nullsFirst ? -1 : 1;
+    }
+    int result = 0;
+    if (column->type == Type::Double) {
+        double x = column->doubles[a];
+        double y = column->doubles[b];
+        result = x < y ? -1 : x > y ? 1 : 0;
+    } else if (column->type->isText()) {
+        result = strcmp(column->texts[a], column->texts[b]);
+    } else {
+        int x = column->ints[a];
+        int y = column->ints[b];
+        result = x < y ? -1 : x > y ? 1 : 0;
+    }
+    return descending ? -result : result;
+}
+
+// How many processor cores this process may use.
+function core_count(): int {
+    try {
+        // Cpus_allowed_list:	0-3,6
+        foreach (explode(file_get_contents("/proc/self/status"), "\n") as line) {
+            if (str_starts_with(line, "Cpus_allowed_list:")) {
+                int count = 0;
+                foreach (explode(trim(explode(line, ":")[1]), ",") as range) {
+                    string[] ends = explode(range, "-");
+                    count += to_int(ends[len(ends) - 1]) - to_int(ends[0]) + 1;
+                }
+                return count;
+            }
+        }
+    } catch (RuntimeException e) {
+        // No /proc: use one.
+    }
+    return 1;
+}

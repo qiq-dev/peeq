@@ -1,0 +1,147 @@
+// Writes results as CSV, JSON, or a table.
+import QueryException from "./errors";
+import Column, Type, Batch from "./column";
+import csv_format from "std/csv";
+import path_extension from "std/file";
+
+enum Format: string {
+    case Csv = "csv";
+    case Tsv = "tsv";
+    case Json = "json";
+    case JsonLines = "jsonl";
+    case Table = "table";
+
+    // The format a file's name asks for.
+    static function ofFile(string path): Format {
+        switch (strtolower(path_extension(path))) {
+            case ".csv":
+                return Format::Csv;
+            case ".tsv", ".tab":
+                return Format::Tsv;
+            case ".json":
+                return Format::Json;
+            case ".jsonl", ".ndjson":
+                return Format::JsonLines;
+            default:
+                throw new QueryException("can't tell what format to write " + path
+                    + " in: name it .csv, .tsv, .json, or .jsonl, or say which format to use");
+        }
+    }
+}
+
+// Results are written in parts, which different processes can make: the
+// start, the rows, some at a time, and the end.
+final class Writer {
+    private string[] keys;
+
+    function __construct(private Format format, private string[] names) {
+        this->keys = array_map(names, fn(string name) => json_encode(name) + ":");
+    }
+
+    function start(): string {
+        switch (this->format) {
+            case Format::Csv, Format::Tsv:
+                return csv_format([this->names], this->delimiter());
+            case Format::Json:
+                return "[";
+            default:
+                return "";
+        }
+    }
+
+    // The rows. In JSON, each starts with the comma that separates it from
+    // the one before, so the first row's must be dropped.
+    function rows(Batch batch): string {
+        if (this->format == Format::Csv || this->format == Format::Tsv) {
+            string[][] rows = [];
+            for (int row = 0; row < batch->size; row++) {
+                string[] fields = [];
+                foreach (batch->columns as column) {
+                    fields[] = column->text(row);
+                }
+                rows[] = fields;
+            }
+            return csv_format(rows, this->delimiter());
+        }
+        string[] parts = [];
+        string before = this->format == Format::Json ? ",\n{" : "{";
+        string after = this->format == Format::Json ? "}" : "}\n";
+        for (int row = 0; row < batch->size; row++) {
+            parts[] = before;
+            foreach (batch->columns as index => column) {
+                if (index > 0) {
+                    parts[] = ",";
+                }
+                parts[] = this->keys[index];
+                parts[] = column->json(row);
+            }
+            parts[] = after;
+        }
+        return implode(parts, "");
+    }
+
+    // How many bytes to drop before the first row.
+    function extra(): int {
+        return this->format == Format::Json ? 1 : 0;
+    }
+
+    function end(bool empty): string {
+        return this->format == Format::Json ? (empty ? "]\n" : "\n]\n") : "";
+    }
+
+    private function delimiter(): string {
+        return this->format == Format::Tsv ? "\t" : ",";
+    }
+}
+
+// The rows in columns that line up, to be read by people.
+function table(string[] names, Batch batch): string {
+    int count = len(names);
+    string[][] cells = [];
+    int[] widths = [];
+    foreach (names as index => name) {
+        string[] column = [shown(name)];
+        for (int row = 0; row < batch->size; row++) {
+            column[] = batch->columns[index]->isNull(row) ? "" : shown(batch->columns[index]->text(row));
+        }
+        int width = 1;
+        foreach (column as cell) {
+            if (len(cell) > width) {
+                width = len(cell);
+            }
+        }
+        cells[] = column;
+        widths[] = width;
+    }
+    string[] lines = [];
+    for (int row = 0; row <= batch->size; row++) {
+        string[] line = [];
+        for (int index = 0; index < count; index++) {
+            string cell = cells[index][row];
+            string space = str_repeat(" ", widths[index] - len(cell));
+            line[] = batch->columns[index]->type->isNumber() ? space + cell : index == count - 1 ? cell : cell + space;
+        }
+        lines[] = implode(line, "  ");
+        if (row == 0) {
+            lines[] = implode(array_map(widths, fn(int width) => str_repeat("─", width)), "  ");
+        }
+    }
+    return implode(lines, "\n") + "\n";
+}
+
+// Text as a table shows it: on one line, without characters that would do
+// something to the terminal, and cut to 60 characters.
+private function shown(string text): string {
+    string[] characters = [];
+    bool changed = false;
+    foreach (str_split(len(text) > 60 ? text[ : 59] + "…": text) as character) {
+        int code = ord(character);
+        if (code < 32 || (code >= 127 && code < 160)) {
+            changed = true;
+            characters[] = character == "\n" ? "↵" : character == "\t" ? " " : "·";
+        } else {
+            characters[] = character;
+        }
+    }
+    return changed || len(text) > 60 ? implode(characters, "") : text;
+}

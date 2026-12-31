@@ -1,0 +1,313 @@
+// A file to query: what format it's in, what columns it has, and how to
+// read parts of it.
+import QueryException, RecordException from "./errors";
+import Column, Type, common_type from "./column";
+import Window from "./window";
+import Reader, Field from "./reader";
+import CsvReader, CsvLayout, csv_layout, guess_delimiter from "./csv";
+import JsonReader, Shape, json_shape, skip_to_object from "./json";
+import File, file_exists, is_dir, is_file, filesize, path_extension, temp_file, unlink from "std/file";
+import GzipReader from "std/compress";
+import min from "std/math";
+
+// How to read a file, where its name and contents don't say.
+class ReadOptions {
+    // "csv", "tsv", "json", or "jsonl".
+    public ?string format = null;
+    // What's between a CSV file's fields.
+    public ?string delimiter = null;
+    // Whether a CSV file's first line has the columns' names.
+    public bool header = true;
+}
+
+// Part of a file: the records that start in [start, end). When `search` is
+// set, `start` may be in the middle of a record, and the first one after it
+// has to be found.
+class Piece {
+    function __construct(public int start, public int end, public bool search) {}
+}
+
+final class Source {
+    // Less than this isn't worth sharing among processes.
+    const int SMALL = 4194304;
+
+    public bool json = false;
+    private bool gzip = false;
+    private byte delimiter = 44;
+    private int size = 0;
+    private int start = 0;
+    // The columns of a CSV file.
+    private Field[] csvFields = [];
+    private Shape shape;
+    // Whether all of the file has been looked at for its columns.
+    private bool whole = false;
+    // Whether records tend to start on a new line, so that a reader can
+    // start in the middle of the file.
+    private bool splits = false;
+    // Where standard input was saved.
+    private string saved = "";
+
+    // `name` is what messages call the file.
+    function __construct(public string name, private string path, ReadOptions options) {
+        this->shape = new Shape([]);
+        if (path == "-") {
+            this->name = "standard input";
+            this->save();
+        } else if (!file_exists(path)) {
+            throw new QueryException(path + ": no such file");
+        } else if (is_dir(path)) {
+            throw new QueryException(path + " is a directory: a query reads one file");
+        } else if (!is_file(path)) {
+            // A pipe, such as <(command) in a shell: read once.
+            this->save();
+        }
+        try {
+            this->inspect(options);
+        } catch (Exception e) {
+            this->close();
+            throw e;
+        }
+    }
+
+    // Copies what can only be read once to a temporary file.
+    private function save(): void {
+        File input = this->path == "-" ? File::stdin() : File::open(this->path);
+        this->saved = temp_file("peeq-");
+        File output = File::open(this->saved, "w");
+        while (true) {
+            byte[] data = input->read(1048576);
+            if (len(data) == 0) {
+                break;
+            }
+            output->writeBytes(data);
+        }
+        output->close();
+        this->path = this->saved;
+    }
+
+    function close(): void {
+        if (this->saved != "") {
+            unlink(this->saved);
+            this->saved = "";
+        }
+    }
+
+    private function inspect(ReadOptions options): void {
+        File file = File::open(this->path);
+        byte[] magic = file->read(2);
+        file->close();
+        this->gzip = len(magic) == 2 && magic[0] == 31 && magic[1] == 139;
+        this->size = this->gzip ? Reader::END : filesize(this->path);
+
+        Window window = this->window(0);
+        window->more(0);
+        string format = options->format ?? this->guessFormat(window->data);
+        if (!in_array(["csv", "tsv", "json", "jsonl"], format)) {
+            throw new QueryException("can't read the format '" + format + "': it's csv, tsv, json, or jsonl");
+        }
+        this->json = format == "json" || format == "jsonl";
+        if (this->json) {
+            this->start = skip_byte_order_mark(window->data);
+            this->splits = has_object_line(window->data);
+            window->data = window->data[this->start:];
+            this->shape = json_shape(window, false);
+            return;
+        }
+        this->splits = true;
+        this->delimiter = format == "tsv" ? 9 : guess_delimiter(window->data);
+        ?string delimiter = options->delimiter;
+        if (delimiter != null) {
+            byte[] bytes = string_to_bytes(delimiter);
+            if (len(bytes) != 1 || in_array([10, 13, 34], to_int(bytes[0]))) {
+                throw new QueryException("a delimiter is one character, such as ; or a tab");
+            }
+            this->delimiter = bytes[0];
+        }
+        try {
+            CsvLayout layout = csv_layout(window, this->delimiter, options->header);
+            this->csvFields = layout->fields;
+            this->start = layout->start;
+        } catch (QueryException e) {
+            throw new QueryException(this->name + ": " + e->getMessage());
+        }
+    }
+
+    private function guessFormat(byte[] data): string {
+        string name = strtolower(this->name);
+        if (str_ends_with(name, ".gz")) {
+            name = name[:-3];
+        }
+        switch (path_extension(name)) {
+            case ".csv":
+                return "csv";
+            case ".tsv", ".tab":
+                return "tsv";
+            case ".json", ".jsonl", ".ndjson":
+                return "json";
+            default:
+        }
+        int at = skip_to_object(data, skip_byte_order_mark(data));
+        return at < len(data) && data[at] == 123 ? "json" : "csv";
+    }
+
+    private function window(int start): Window {
+        if (this->gzip) {
+            GzipReader reader = GzipReader::open(this->path);
+            Window window = new Window(fn(int length) => reader->read(length));
+            // There's no seeking in gzip.
+            while (window->base + len(window->data) < start && !window->ended) {
+                window->more(len(window->data));
+            }
+            if (start > window->base) {
+                window->data = window->data[start - window->base:];
+                window->base = start;
+            }
+            return window;
+        }
+        File file = File::open(this->path);
+        file->seek(start);
+        return new Window(fn(int length) => file->read(length), start);
+    }
+
+    // The columns SELECT * selects.
+    function columns(): Field[] {
+        if (!this->json) {
+            return this->csvFields;
+        }
+        Field[] fields = [];
+        foreach (this->shape->inside as index => shape) {
+            fields[] = new Field(this->shape->names[index], shape->path, 0, shape->type);
+        }
+        return fields;
+    }
+
+    // The column a name means, or null if there's none: one with the same
+    // name, or else one that differs only in case.
+    function find(string[] parts): ?Field {
+        if (this->json) {
+            ?Shape shape = this->shape;
+            foreach (parts as part) {
+                shape = shape?->find(part);
+            }
+            if (shape == null) {
+                // A key with a dot in it.
+                shape = this->shape->find(implode(parts, "."));
+            }
+            return shape == null ? null : new Field(implode(shape->path, "."), shape->path, 0, shape->type);
+        }
+        string name = implode(parts, ".");
+        foreach (this->csvFields as field) {
+            if (field->name == name) {
+                return field;
+            }
+        }
+        foreach (this->csvFields as field) {
+            if (strtolower(field->name) == strtolower(name)) {
+                return field;
+            }
+        }
+        return null;
+    }
+
+    // Notes that a column has values of a wider type.
+    function widen(Field field, Type type): void {
+        if (!this->json) {
+            this->csvFields[field->position]->type = common_type(this->csvFields[field->position]->type, type);
+            return;
+        }
+        ?Shape shape = this->shape;
+        foreach (field->path as part) {
+            shape = shape?->find(part);
+        }
+        if (shape != null) {
+            shape->type = common_type(shape->type, type);
+        }
+    }
+
+    // Looks at all of the file for JSON keys that the first records don't
+    // have. False if that has been done already.
+    function lookFurther(): bool {
+        if (!this->json || this->whole) {
+            return false;
+        }
+        this->whole = true;
+        this->shape = json_shape(this->window(this->start), true);
+        return true;
+    }
+
+    // The file in up to `count` pieces.
+    function pieces(int count): Piece[] {
+        int length = this->size - this->start;
+        int parts = this->gzip || !this->splits || length < Source::SMALL ? 1 : min(count, length / 1048576);
+        Piece[] pieces = [];
+        for (int part = 0; part < parts; part++) {
+            pieces[] = new Piece(this->start + length / parts * part,
+                part == parts - 1 ? Reader::END : this->start + length / parts * (part + 1), part > 0);
+        }
+        return pieces;
+    }
+
+    // Reads a piece's records. With `every`, a JSON key that isn't one of
+    // the fields is an error.
+    function reader(Piece piece, Field[] fields, bool every): Reader {
+        Window window = piece->search ? this->findStart(piece->start) : this->window(piece->start);
+        if (this->json) {
+            return new JsonReader(window, fields, piece->end, every);
+        }
+        return new CsvReader(window, fields, piece->end, this->delimiter, len(this->csvFields));
+    }
+
+    // A window that starts at the first line that starts at or after
+    // `start`; in JSON, one that starts an object. A line break inside a
+    // CSV field looks the same as one between records, so this is a guess:
+    // the reader of the piece before finds out whether it's right.
+    private function findStart(int start): Window {
+        Window window = this->window(start - 1);
+        window->more(0);
+        int at = 0;
+        while (true) {
+            byte[] data = window->data;
+            while (at < len(data) && (data[at] != 10 || (this->json && at + 1 < len(data) && data[at + 1] != 123))) {
+                at++;
+            }
+            if (at + 1 < len(data) || window->ended) {
+                window->data = at + 1 < len(data) ? data[at + 1 :]: [];
+                window->base += min(at + 1, len(data));
+                return window;
+            }
+            window->more(at);
+            at = 0;
+        }
+    }
+
+    // What's wrong with a record, and on which line.
+    function describe(string message, int position): string {
+        int line = 1;
+        Window window = this->window(0);
+        while (!window->ended && window->base + len(window->data) < position) {
+            window->more(len(window->data));
+            byte[] data = window->data;
+            int end = min(len(data), position - window->base);
+            for (int at = 0; at < end; at++) {
+                if (data[at] == 10) {
+                    line++;
+                }
+            }
+        }
+        return f"{this->name}, line {line}: {message}";
+    }
+}
+
+private function skip_byte_order_mark(byte[] data): int {
+    return len(data) >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 ? 3 : 0;
+}
+
+// Whether a line starts with an object.
+private function has_object_line(byte[] data): bool {
+    for (int at = 1; at < len(data); at++) {
+        if (data[at] == 123 && data[at - 1] == 10) {
+            return true;
+        }
+    }
+    return false;
+}

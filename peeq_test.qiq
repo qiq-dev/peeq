@@ -1,0 +1,252 @@
+import Test from "std/testing";
+import query, export, describe, Query, Rows, ColumnInfo from "./peeq";
+import QueryException from "./errors";
+import run from "./cli";
+import temp_file, file_put_contents, file_put_bytes, file_get_contents, unlink from "std/file";
+import gzencode from "std/compress";
+
+function users(): string {
+    return "id,name,country,age,score,active,zip\n1,Ada,GB,36,9.5,true,00123\n2,\"Lin, Jr\",US,29,7.25,false,90210\n"
+        + "3,\"Say \"\"hi\"\"\",GB,,8,true,10001\n4,Zoë,,41,,true,\n5,\"two\nlines\",US,29,1e2,false,77777\n";
+}
+
+// Runs a query on a file with the given text, called @ in the query, and
+// returns its rows as JSON.
+function on(string text, string sql, int jobs = 1): string {
+    string path = temp_file("peeq-test-");
+    file_put_contents(path, text);
+    try {
+        return new Query(str_replace(sql, "@", "'" + path + "'"))->jobs(jobs)->run()->toJson();
+    } finally {
+        unlink(path);
+    }
+}
+
+function error_of(function(): string body): string {
+    try {
+        return "no error: " + body();
+    } catch (QueryException e) {
+        return e->getMessage();
+    }
+}
+
+function contains(Test t, string text, string part): void {
+    if (!str_contains(text, part)) {
+        t->equal(text, "... " + part + " ...");
+    }
+}
+
+function test_select_and_where(Test t): void {
+    t->equal(on(users(), "select name, age from @ where age > 30"),
+        `[{"name":"Ada","age":36},{"name":"Zoë","age":41}]`);
+    t->equal(on(users(), "SELECT id FROM @ u WHERE u.active AND NOT u.country = 'US'"), `[{"id":1},{"id":3}]`);
+    t->equal(on(users(), "select id from @ where country is null or name like '%,%'"), `[{"id":2},{"id":4}]`);
+    t->equal(on(users(), "select id from @ where age between 29 and 36 and id not in (2, 7)"), `[{"id":1},{"id":5}]`);
+}
+
+function test_types_of_csv_values(Test t): void {
+    t->equal(on(users(), "select * from @ limit 1"),
+        `[{"id":1,"name":"Ada","country":"GB","age":36,"score":9.5,"active":true,"zip":"00123"}]`);
+    // Codes stay text; nothing but true and false is a bool.
+    t->equal(on("a,b,c,d,e\n+1,1.50,-0,9223372036854775807,yes\n", "select * from @"),
+        `[{"a":"+1","b":1.5,"c":-0,"d":9223372036854775807,"e":"yes"}]`);
+    t->equal(on("a\n9223372036854775808\n", "select * from @"), `[{"a":"9223372036854775808"}]`);
+}
+
+function test_null_logic(Test t): void {
+    string text = "a,b\n1,\n,2\n";
+    t->equal(on(text, "select a = 1 and b = 2 x, a = 1 or b = 9 y, a + b z, coalesce(a, b) c from @"),
+        `[{"x":null,"y":true,"z":null,"c":1},{"x":null,"y":null,"z":null,"c":2}]`);
+    t->equal(on(text, "select a from @ where a not in (5, null)"), "[]");
+    t->equal(on(text, "select 1 / 0 x, 1 / 2 y, 7 % 0 z from @ limit 1"), `[{"x":null,"y":0.5,"z":null}]`);
+}
+
+function test_functions(Test t): void {
+    t->equal(on("t\n Ab.c \n", "select lower(t) a, trim(t) b, length(t) c, substr(t, 2, 3) d, replace(t, 'b', 'xx') e, "
+        + "regexp_matches(t, '^ A') f, concat(t, null, 1) g, t || 1 h from @"),
+        `[{"a":" ab.c ","b":"Ab.c","c":6,"d":"Ab.","e":" Axx.c ","f":true,"g":" Ab.c 1","h":" Ab.c 1"}]`);
+    t->equal(on("n\n-2.567\n",
+        "select abs(n) a, round(n, 1) b, floor(n) c, ceil(n) d, cast(n as int) e, cast('x' as int) f, "
+        + "round(1234, -2) g, nullif(n, n) h, case when n > 0 then 'up' else 'down' end i from @"),
+        `[{"a":2.567,"b":-2.6,"c":-3,"d":-2,"e":-3,"f":null,"g":1200,"h":null,"i":"down"}]`);
+    t->equal(on("t\na%b\n", "select t like 'a_b' x, t like 'A%' y, t ilike 'A%' z, t like '%c%' w from @"),
+        `[{"x":true,"y":false,"z":true,"w":false}]`);
+}
+
+function test_groups(Test t): void {
+    t->equal(on(users(),
+        "select country, count(*) n, avg(age) a, min(name) m, count(distinct age) d from @ group by country order by n desc, 1"),
+        `[{"country":"GB","n":2,"a":36,"m":"Ada","d":1},{"country":"US","n":2,"a":29,"m":"Lin, Jr","d":1},{"country":null,"n":1,"a":41,"m":"Zoë","d":1}]`);
+    t->equal(on(users(), "select length(country) l, sum(id) + 1 s from @ group by l having count(*) > 1"),
+        `[{"l":2,"s":12}]`);
+    // Without GROUP BY there's always one row.
+    t->equal(on(users(), "select count(*) c, sum(age) s from @ where id > 99"), `[{"c":0,"s":null}]`);
+    t->equal(on(users(), "select country, count(*) c from @ where id > 99 group by country"), "[]");
+    t->equal(on(users(), "select distinct country, active from @ order by country, active limit 2"),
+        `[{"country":"GB","active":true},{"country":"US","active":false}]`);
+}
+
+function test_order_and_limit(Test t): void {
+    t->equal(on(users(), "select id from @ order by age desc, id desc limit 3 offset 1"),
+        `[{"id":1},{"id":5},{"id":2}]`);
+    t->equal(on(users(), "select id from @ order by age nulls first limit 1"), `[{"id":3}]`);
+    t->equal(on(users(), "select id * -1 as x from @ order by x limit 2"), `[{"x":-5},{"x":-4}]`);
+    t->equal(on(users(), "select id from @ limit 0"), "[]");
+    t->equal(on(users(), "select id from @ offset 9"), "[]");
+}
+
+function test_csv_layouts(Test t): void {
+    // A byte order mark, Windows line endings, blank lines, and names used
+    // twice or left out.
+    t->equal(on("\u{FEFF}a;a;;\"b;c\"\r\n\r\n1;2;3;\"4\"\r\n", "select * from @"),
+        `[{"a":1,"a_2":2,"column3":3,"b;c":4}]`);
+    t->equal(on("a\tb\n1\tx,y", "select b from @"), `[{"b":"x,y"}]`);
+    t->equal(on("a,b\n", "select * from @"), "[]");
+    string path = temp_file("peeq-test-");
+    // Latin-1.
+    file_put_bytes(path, [110, 10, 99, 97, 102, 233, 10]);
+    t->equal(query("select n from '" + path + "'")->toJson(), `[{"n":"café"}]`);
+    file_put_contents(path, "1|x\n2|y\n");
+    t->equal(new Query("select column2 from '" + path
+        + "' where column1 = 2")->noHeader()->delimiter("|")->run()->toJson(),
+        `[{"column2":"y"}]`);
+    file_put_bytes(path, gzencode(string_to_bytes(users())));
+    t->equal(query("select count(*) n from '" + path + "'")->toJson(), `[{"n":5}]`);
+    unlink(path);
+}
+
+function test_json(Test t): void {
+    string lines = `{"id":1,"user":{"name":"Ada","tags":["a", "b"]},"ok":true}
+{"id":2,"user":{"name":"L\u00e9\n"},"ok":null}
+{"id":2.5,"user":null,"x.y":[]}`;
+    t->equal(on(lines, "select id, user.name, user.tags t, ok, x.y z from @"),
+        `[{"id":1,"user.name":"Ada","t":["a","b"],"ok":true,"z":null},{"id":2,"user.name":"Lé\n","t":null,"ok":null,"z":null},{"id":2.5,"user.name":null,"t":null,"ok":null,"z":[]}]`);
+    t->equal(on("[\n  {\"a\": 1, \"b\": {\"c\" : \" d \"}},\n  {\"a\": \"x\"}\n]", "select * from @"),
+        `[{"a":"1","b":{"c":" d "}},{"a":"x","b":null}]`);
+    t->equal(on("[]", "select count(*) n from @"), `[{"n":0}]`);
+}
+
+// A file large enough to be read by several processes, whose types and keys
+// change after the part that's looked at first.
+function test_large_files(Test t): void {
+    string[] csv = ["id,v,t"];
+    string[] json = [];
+    int sum = 0;
+    for (int i = 0; i < 150000; i++) {
+        string v = i == 140000 ? "0.5" : to_string(i % 100);
+        sum += i == 140000 ? 0 : i % 100;
+        csv[] = f"{i},{v},\"line one of a note\n{i},2,\"\"three\"\"\"";
+        json[] = "{\"id\":" + to_string(i) + ",\"v\":" + v + (i == 149999 ? ",\"late\":1" : "")
+            + ",\"t\":\"a note that takes up some room\"}";
+    }
+    string text = implode(csv, "\n");
+    string expected = "[{\"n\":150000,\"s\":" + to_string(sum) + ".5,\"d\":101}]";
+    foreach ([1, 3] as jobs) {
+        t->equal(on(text, "select count(*) n, sum(v) s, count(distinct v) d from @", jobs), expected);
+        t->equal(on(implode(json, "\n"), "select count(*) n, sum(v) s, count(distinct v) d from @", jobs), expected);
+        t->equal(on(implode(json, "\n"), "select late from @ where late is not null", jobs), `[{"late":1}]`);
+        t->equal(on(implode(json, "\n"), "select * from @ order by id desc limit 1", jobs),
+            `[{"id":149999,"v":99,"t":"a note that takes up some room","late":1}]`);
+        t->equal(on(text, "select id from @ where t like '%\n77777,%' or id in (0, 149999)", jobs),
+            `[{"id":0},{"id":77777},{"id":149999}]`);
+        contains(t, error_of(fn() => on(text + "\n1,2", "select count(*) from @", jobs)),
+            "line 300002: it has 2 field(s), but the header has 3");
+    }
+}
+
+function test_mistakes(Test t): void {
+    contains(t, error_of(fn() => on(users(), "select nme from @")), "has no column 'nme'; its columns are: id, name,");
+    t->equal(error_of(fn() => on(users(), "select name, count(*) from @")),
+        "name has many values in each group: add it to GROUP BY, or use a function such as MIN(name)");
+    contains(t, error_of(fn() => on(users(), "select * from @ where zip = 90210")), "can't compare text with int");
+    contains(t, error_of(fn() => on(users(), "select * from @ where count(*) > 1")),
+        "can't be inside WHERE; use HAVING");
+    t->equal(error_of(fn() => on(users(), "select * from @ where")),
+        "expected a value after 'where', not the end of the query");
+    contains(t, error_of(fn() => on(users(), "select a from @ join b.csv")), "joins aren't supported yet");
+    contains(t, error_of(fn() => on("a,b\n1,2\n1\n", "select a from @")),
+        "line 3: it has 1 field(s), but the header has 2");
+    contains(t, error_of(fn() => on("a\n\"x\n", "select a from @")), "line 2: a \" is never closed");
+    contains(t, error_of(fn() => on("{\"a\":1}\n{\"a\":oops}\n", "select a from @")),
+        "line 2: expected a value, not oops");
+    contains(t, error_of(fn() => on("a\n9223372036854775807\n", "select a + 1 from @")), "is too large for an int");
+    contains(t, error_of(fn() => on("a\n9223372036854775807\n1\n", "select sum(a) from @")),
+        "a sum is too large for an int");
+    t->equal(error_of(fn() => on("", "select * from /no/such.csv")), "/no/such.csv: no such file");
+}
+
+function test_the_library(Test t): void {
+    string path = temp_file("peeq-test-");
+    file_put_contents(path, users());
+    Rows rows = query("select name, age, score, active, id * 1.0 as d from '" + path + "'");
+    t->equal(rows->count(), 5);
+    string[] seen = [];
+    foreach (rows as row) {
+        seen[] = row->getString("name") + " " + to_string(row->getIntOrNull("age") ?? 0) + " "
+            + to_string(row->getBool("active"));
+    }
+    t->equal(seen[:3], ["Ada 36 true", "Lin, Jr 29 false", "Say \"hi\" 0 true"]);
+    t->equal(rows->row(0)->getDouble("score"), 9.5);
+    t->equal(rows->row(0)->getDouble("age"), 36.0);
+    t->equal(rows->row(0)->getString("age"), "36");
+    t->equal(rows->row(3)->isNull("score"), true);
+    t->equal(array_map(rows->columns(), fn(ColumnInfo column) => column->type),
+        ["text", "int", "double", "bool", "double"]);
+    contains(t, error_of(fn() => to_string(rows->row(2)->getInt("age"))), "column 'age' is null in row 2");
+    contains(t, error_of(fn() => to_string(rows->row(0)->getInt("name"))), "is text, so it can't be read as an int");
+    contains(t, error_of(fn() => rows->row(0)->getString("x")), "the result has no column 'x'");
+
+    // Values can't change the query.
+    string sql = "select id from '" + path + "' where name = ? or id = ?";
+    t->equal(new Query(sql)->bindString("x' or '1'='1")->bindInt(2)->run()->toJson(), `[{"id":2}]`);
+    contains(t, error_of(fn() => new Query(sql)->bindInt(1)->run()->toJson()), "more ? placeholders");
+    t->equal(describe(path)[6]->name + " " + describe(path)[6]->type, "zip text");
+    unlink(path);
+}
+
+function test_writing(Test t): void {
+    string path = temp_file("peeq-test-");
+    file_put_contents(path, users());
+    string sql = "select id, name from '" + path + "' where id in (2, 4)";
+    foreach ({".csv" => "id,name\n2,\"Lin, Jr\"\n4,Zoë\n", ".tsv" => "id\tname\n2\tLin, Jr\n4\tZoë\n",
+        ".json" => "[\n{\"id\":2,\"name\":\"Lin, Jr\"},\n{\"id\":4,\"name\":\"Zoë\"}\n]\n",
+        ".jsonl" => "{\"id\":2,\"name\":\"Lin, Jr\"}\n{\"id\":4,\"name\":\"Zoë\"}\n"} as extension => expected) {
+        t->equal(export(sql, path + extension), 2);
+        t->equal(file_get_contents(path + extension), expected);
+        // With an order, the rows are put together in memory instead.
+        export(sql + " order by id", path + extension);
+        t->equal(file_get_contents(path + extension), expected);
+        unlink(path + extension);
+    }
+    export("select id from '" + path + "' where id = 9", path + ".json");
+    t->equal(file_get_contents(path + ".json"), "[]\n");
+    unlink(path + ".json");
+
+    // The file may be the one that's read, and is left alone if the query
+    // fails.
+    new Query("select id from '" + path + "' where id > 3")->writeTo(path, "csv");
+    t->equal(file_get_contents(path), "id\n4\n5\n");
+    contains(t, error_of(fn() => to_string(new Query("select nope from '" + path + "'")->writeTo(path,
+        "csv"))), "no column");
+    t->equal(file_get_contents(path), "id\n4\n5\n");
+    contains(t, error_of(fn() => to_string(export("select 1 from '" + path + "'", "out.txt"))),
+        "can't tell what format");
+    unlink(path);
+}
+
+function test_tables(Test t): void {
+    string path = temp_file("peeq-test-");
+    file_put_contents(path, "n,t\n5,a\n10,\"b\nc\"\n");
+    t->equal(query("select * from '" + path + "'")->toTable(), " n  t\n──  ───\n 5  a\n10  b↵c\n");
+    unlink(path);
+}
+
+function test_the_command(Test t): void {
+    t->equal(run([]), 2);
+    t->equal(run(["--nope"]), 2);
+    t->equal(run(["--format", "xml", "select"]), 2);
+    t->equal(run(["--jobs=0", "select"]), 2);
+    t->equal(run(["a", "b"]), 2);
+    t->equal(run(["nope.csv"]), 1);
+    t->equal(run(["select * from nope.csv"]), 1);
+}

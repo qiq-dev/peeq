@@ -1,0 +1,145 @@
+# peeq
+
+SQL for CSV and JSON files: on the command line, or as a library in your own [qiq](https://qiq-lang.com/) programs. It's one 2 MB program that needs nothing else installed, no database, and no import step.
+
+```sh
+peeq "select country, count(*) as users, avg(age) from users.csv group by country order by users desc"
+```
+
+```text
+country  users  avg(age)
+───────  ─────  ────────
+GB         412      36.2
+US         388      41.7
+```
+
+```sh
+peeq users.csv                                    # its columns, and the first rows
+peeq "select * from users.csv where age > 30" -o adults.json
+peeq events.jsonl.gz -o events.csv                # convert a whole file
+curl -s https://example.com/data.json | peeq "select id, user.name from - limit 5"
+```
+
+## Install
+
+Build it with [qiq](https://qiq-lang.com/) 1.2 or later, on Linux:
+
+```sh
+qiq build main.qiq -o peeq
+```
+
+## Files
+
+peeq reads CSV, TSV, JSON (an array of objects), and JSON Lines, gzipped or not. It goes by the file's name, or by its contents if the name doesn't say. `-` is standard input. Quote a name that has spaces: `from 'my file.csv'`.
+
+**CSV.** The first line is the columns' names, unless you say `--no-header`. The delimiter is guessed from `,`, tab, `;`, and `|`. An empty field is null. Text that isn't UTF-8 is read as Latin-1.
+
+**Types** come from the values. A CSV column is `int`, `double`, or `bool` only if every value read is one; otherwise it's `text`. So `00123` and `+44` stay as they are, and a column of them is text: compare it with `'00123'`. Dates are text, which sorts and compares correctly when they're written `2026-12-31`.
+
+**JSON.** `user.name` is the key `name` in the object `user`. An object or array is a `json` value: it can be selected and written out again as JSON.
+
+## SQL
+
+```text
+SELECT [DISTINCT] ... FROM file [alias]
+[WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ... [DESC] [NULLS FIRST]] [LIMIT n] [OFFSET n]
+```
+
+| | |
+| --- | --- |
+| Operators | `+ - * / %`, `\|\|`, `= <> < <= > >=`, `AND OR NOT`, `IS NULL`, `IN (...)`, `BETWEEN`, `LIKE`, `ILIKE`, `CASE`, `CAST(x AS type)` |
+| Aggregates | `COUNT(*)`, `COUNT(x)`, `COUNT(DISTINCT x)`, `SUM`, `AVG`, `MIN`, `MAX` |
+| Text | `LOWER`, `UPPER`, `TRIM`, `LENGTH`, `SUBSTR`, `REPLACE`, `CONCAT`, `REGEXP_MATCHES` |
+| Numbers | `ABS`, `ROUND`, `FLOOR`, `CEIL` |
+| Nulls | `COALESCE`, `NULLIF` |
+
+- `/` always gives a double: `1 / 2` is `0.5`. Dividing by zero gives null, and so does a `CAST` that doesn't make sense.
+- Column names match whatever their case. Put one with spaces in double quotes: `"First Name"`.
+- Nulls sort last, unless you say `NULLS FIRST`.
+
+It doesn't do joins, subqueries, or window functions yet, and it can't change a file with `INSERT`, `UPDATE`, or `DELETE`.
+
+## Options
+
+| Option | Does |
+| --- | --- |
+| `-o`, `--output <file>` | Writes the rows to a `.csv`, `.tsv`, `.json`, or `.jsonl` file. It may be the one that's read: it's replaced once the query has finished |
+| `-f`, `--format <format>` | Writes them as `table` (the default), `csv`, `tsv`, `json`, or `jsonl` |
+| `-i`, `--input <format>` | Says what the file is: `csv`, `tsv`, `json`, or `jsonl` |
+| `-d`, `--delimiter <char>` | Says what's between a CSV file's fields |
+| `--no-header` | The first line isn't names: the columns are `column1`, `column2`, and so on |
+| `-j`, `--jobs <count>` | How many processes to use (default: one per core) |
+
+A table cuts long text to 60 characters. The other formats never do.
+
+It exits with 0, 1 if the query can't be run, or 2 if the options are wrong.
+
+## In your own programs
+
+```sh
+qiq get github.com/qiq-dev/peeq
+```
+
+```qiq
+import query from "github.com/qiq-dev/peeq";
+
+foreach (query("select name, age from 'users.csv' where age > 30") as row) {
+    println(row->getString("name"), row->getInt("age"));
+}
+```
+
+Rows have `getString`, `getInt`, `getDouble`, and `getBool`, and each has a form such as `getIntOrNull` for columns with nulls. `toJson` lets `json_decode` make objects of your own class:
+
+```qiq
+class User {
+    function __construct(public string name, public int age) {}
+}
+
+User[] users = json_decode(query("select name, age from 'users.csv' where age is not null")->toJson());
+```
+
+Use `Query` for values that come from elsewhere. They go in `?` placeholders, never into the SQL, so they can't change what it does:
+
+```qiq
+import Query from "github.com/qiq-dev/peeq";
+
+int written = new Query("select * from 'users.csv' where country = ? and age > ?")
+    ->bindString(country)
+    ->bindInt(30)
+    ->writeTo("found.json");
+```
+
+`Query` also has `format`, `delimiter`, `noHeader`, and `jobs`, for the options above. `export(sql, path)` is short for `new Query(sql)->writeTo(path)`, and `describe(path)` lists a file's columns.
+
+Anything that goes wrong throws `QueryException`, from `"github.com/qiq-dev/peeq/errors"`, with a message that says what and, for bad data, on which line.
+
+The rows of `query` are kept in memory. `writeTo` can write any number of them, unless the query has `ORDER BY`, `GROUP BY`, or `LIMIT`.
+
+## Speed
+
+Against [DuckDB](https://duckdb.org/) 1.4.3, the fastest tool of this kind that we know of, on an Intel i7-1165G7 (4 cores, 8 threads):
+
+| Query | peeq | DuckDB |
+| --- | ---: | ---: |
+| Count a small file (20,000 rows, 1 MB) | 0.01 s | 0.04 s |
+| Count the rows of a CSV file | 0.14 s | 0.26 s |
+| Group them into 8 groups | 0.28 s | 0.34 s |
+| Group a JSON Lines file into 8 groups | 0.25 s | 0.20 s |
+| Find one row, with all its columns | 0.61 s | 0.47 s |
+| Group them into 200,000 groups | 1.24 s | 0.42 s |
+
+The CSV file has 5 million rows (293 MB) and the JSON Lines file 2 million (255 MB). Both are made up, and were already in the disk cache. Each time is the best of five.
+
+DuckDB does far more, and is much quicker when there are many groups. peeq is 2 MB to its 57 MB, and starts faster.
+
+A large file is shared among processes, except for a gzipped one, or a JSON array that doesn't start each object on a new line.
+
+## Running the tests
+
+```sh
+qiq test
+```
+
+## License
+
+MIT: see [LICENSE](LICENSE).

@@ -1,0 +1,171 @@
+// Splits SQL into tokens.
+import QueryException from "./errors";
+
+enum TokenKind {
+    // A keyword or a name.
+    case Word;
+    // A name in double quotes or backticks: never a keyword.
+    case Name;
+    case Text;
+    case Number;
+    case Symbol;
+    // A file named after FROM without quotes.
+    case Path;
+    case End;
+}
+
+class Token {
+    // `text` is the token's value: without quotes, for one that has them.
+    // It's at source[start:end].
+    function __construct(public TokenKind kind, public string text, public int start, public int end) {}
+
+    function isWord(string keyword): bool {
+        return this->kind == TokenKind::Word && strtolower(this->text) == keyword;
+    }
+
+    function isSymbol(string symbol): bool {
+        return this->kind == TokenKind::Symbol && this->text == symbol;
+    }
+
+    // The token as an error message shows it.
+    function describe(): string {
+        switch (this->kind) {
+            case TokenKind::End:
+                return "the end of the query";
+            case TokenKind::Text:
+                return "the text '" + this->text + "'";
+            default:
+                return "'" + this->text + "'";
+        }
+    }
+}
+
+final class Lexer {
+    private string[] characters;
+    private int at = 0;
+
+    function __construct(private string source) {
+        this->characters = str_split(source);
+    }
+
+    function tokens(): Token[] {
+        Token[] tokens = [];
+        while (true) {
+            this->skipSpace();
+            int start = this->at;
+            if (len(tokens) > 0 && tokens[len(tokens) - 1]->isWord("from")
+                && !in_array(["", "'", "\"", "`", "("], this->peek())) {
+                tokens[] = this->path(start);
+                continue;
+            }
+            Token token = this->next(start);
+            tokens[] = token;
+            if (token->kind == TokenKind::End) {
+                return tokens;
+            }
+        }
+    }
+
+    // The character `ahead` of this one, or "" past the end.
+    private function peek(int ahead = 0): string {
+        return this->characters[this->at + ahead] ?? "";
+    }
+
+    private function skipSpace(): void {
+        while (this->at < len(this->characters)) {
+            if (ctype_space(this->peek())) {
+                this->at++;
+            } else if (this->peek() == "-" && this->peek(1) == "-" && this->peek(2) != "") {
+                while (this->peek() != "" && this->peek() != "\n") {
+                    this->at++;
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    private function path(int start): Token {
+        while (this->peek() != "" && !ctype_space(this->peek()) && this->peek() != ";") {
+            this->at++;
+        }
+        return this->token(TokenKind::Path, start);
+    }
+
+    private function token(TokenKind kind, int start): Token {
+        return new Token(kind, implode(this->characters[start:this->at], ""), start, this->at);
+    }
+
+    private function next(int start): Token {
+        string first = this->peek();
+        if (first == "") {
+            return new Token(TokenKind::End, "", start, start);
+        }
+        if (first == "'") {
+            return this->quoted(TokenKind::Text, start);
+        }
+        if (first == "\"" || first == "`") {
+            return this->quoted(TokenKind::Name, start);
+        }
+        if (ctype_digit(first) || (first == "." && ctype_digit(this->peek(1)))) {
+            return this->number(start);
+        }
+        if (is_name_character(first)) {
+            while (is_name_character(this->peek())) {
+                this->at++;
+            }
+            return this->token(TokenKind::Word, start);
+        }
+        this->at += in_array(["<=", ">=", "<>", "!=", "||", "=="], first + this->peek(1)) ? 2 : 1;
+        if (this->at == start + 1 && !str_contains("()+-*/%=<>,.;?", first)) {
+            throw new QueryException("the query has a character that isn't SQL: " + first);
+        }
+        return this->token(TokenKind::Symbol, start);
+    }
+
+    // Text between quotes, where a doubled quote stands for one.
+    private function quoted(TokenKind kind, int start): Token {
+        string quote = this->peek();
+        this->at++;
+        string[] text = [];
+        while (true) {
+            string character = this->peek();
+            if (character == "") {
+                throw new QueryException("a " + quote + " is never closed: "
+                    + implode(this->characters[start:start + 20], ""));
+            }
+            this->at++;
+            if (character == quote) {
+                if (this->peek() != quote) {
+                    return new Token(kind, implode(text, ""), start, this->at);
+                }
+                this->at++;
+            }
+            text[] = character;
+        }
+    }
+
+    private function number(int start): Token {
+        while (ctype_digit(this->peek()) || this->peek() == ".") {
+            this->at++;
+        }
+        if (this->peek() == "e" || this->peek() == "E") {
+            int sign = this->peek(1) == "-" || this->peek(1) == "+" ? 1 : 0;
+            if (ctype_digit(this->peek(1 + sign))) {
+                this->at += 1 + sign;
+                while (ctype_digit(this->peek())) {
+                    this->at++;
+                }
+            }
+        }
+        if (is_name_character(this->peek())) {
+            throw new QueryException("'" + implode(this->characters[start:this->at + 1], "")
+                + "' isn't a number; put a name that starts with a digit in double quotes");
+        }
+        return this->token(TokenKind::Number, start);
+    }
+}
+
+private function is_name_character(string character): bool {
+    return ctype_alnum(character) || character == "_" || (character != "" && ord(character) > 127);
+}

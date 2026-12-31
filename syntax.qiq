@@ -1,0 +1,71 @@
+// What the parser makes of a query.
+import Type from "./column";
+
+enum Value {
+    case Null;
+    case Bool(bool value);
+    case Int(int value);
+    case Double(double value);
+    case Text(string value);
+}
+
+enum Expr {
+    case Literal(Value value);
+    // A column as it's written: ["user", "name"] for user.name.
+    case Name(string[] parts);
+    // A column by its position, once it's known which one a name means.
+    case Slot(int index);
+    // "-", "not", or "is null".
+    case Unary(string op, Expr operand);
+    // Arithmetic, "||", comparisons, "and", "or", "like", and "ilike".
+    case Binary(string op, Expr left, Expr right);
+    case Call(string name, Expr[] arguments, bool distinct);
+    // The * of count(*).
+    case Star;
+    case When(Expr[] conditions, Expr[] results, ?Expr otherwise);
+    case Cast(Expr operand, Type type);
+    case OneOf(Expr operand, Expr[] values);
+
+    // The same expression with each direct part replaced.
+    function rebuild(function(Expr): Expr change): Expr {
+        return match (this) {
+            Expr::Unary(op, operand) => Expr::Unary(op, change(operand)),
+            Expr::Binary(op, left, right) => Expr::Binary(op, change(left), change(right)),
+            Expr::Call(name, arguments, distinct) => Expr::Call(name, array_map(arguments, change), distinct),
+            Expr::When(conditions, results, otherwise) => Expr::When(array_map(conditions, change),
+                array_map(results, change), otherwise == null ? null : change(otherwise)),
+            Expr::Cast(operand, type) => Expr::Cast(change(operand), type),
+            Expr::OneOf(operand, values) => Expr::OneOf(change(operand), array_map(values, change)),
+            default => this,
+        };
+    }
+}
+
+// One of the things to select. `name` is its heading: the alias, or else
+// the expression as it was written.
+class Item {
+    function __construct(public Expr value, public string name, public bool named) {}
+
+    // Whether it's *, for every column.
+    function isStar(): bool {
+        return this->value instanceof Expr::Star;
+    }
+}
+
+class Order {
+    function __construct(public Expr value, public bool descending, public bool nullsFirst) {}
+}
+
+class Select {
+    public bool distinct = false;
+    public Item[] items = [];
+    public string path = "";
+    public string alias = "";
+    public ?Expr where = null;
+    public Expr[] groupBy = [];
+    public ?Expr having = null;
+    public Order[] orderBy = [];
+    // -1 for no limit.
+    public int limit = -1;
+    public int offset = 0;
+}

@@ -1,0 +1,207 @@
+// Values, stored a column at a time: a query works on a few thousand rows
+// at once, with each column's values together in one array.
+
+enum Type: string {
+    // Only nulls: nothing is known about the type yet.
+    case Null = "null";
+    case Bool = "bool";
+    case Int = "int";
+    case Double = "double";
+    case Text = "text";
+    // An object or array, as its JSON text.
+    case Json = "json";
+
+    function isNumber(): bool {
+        return this == Type::Int || this == Type::Double;
+    }
+
+    // Whether the values are strings.
+    function isText(): bool {
+        return this == Type::Text || this == Type::Json;
+    }
+}
+
+// The narrowest type that holds the values of both.
+function common_type(Type a, Type b): Type {
+    if (a == b || b == Type::Null) {
+        return a;
+    }
+    if (a == Type::Null) {
+        return b;
+    }
+    return a->isNumber() && b->isNumber() ? Type::Double : Type::Text;
+}
+
+// The values of one column. Which array they're in depends on the type:
+// ints and bools (1 or 0) in `ints`, doubles in `doubles`, and text and JSON
+// in `texts`.
+final class Column {
+    public int[] ints = [];
+    public double[] doubles = [];
+    public string[] texts = [];
+    // Which rows are null, or empty if none are.
+    public bool[] nulls = [];
+    public int size = 0;
+    // The same value for every row, stored once.
+    public bool constant = false;
+
+    function __construct(public Type type) {}
+
+    // A column of `size` zeros or empty strings, to be filled in.
+    static function sized(Type type, int size): Column {
+        Column column = new Column(type);
+        column->size = size;
+        if (type == Type::Double) {
+            column->doubles = new double[size];
+        } else if (type->isText()) {
+            column->texts = array_repeat("", size);
+        } else {
+            column->ints = new int[size];
+        }
+        return column;
+    }
+
+    static function allNull(Type type): Column {
+        Column column = Column::sized(type, 1);
+        column->nulls = [true];
+        column->constant = true;
+        return column;
+    }
+
+    function isNull(int row): bool {
+        return len(this->nulls) > 0 && this->nulls[this->constant ? 0 : row];
+    }
+
+    // Marks a row of a sized column as null.
+    function setNull(int row): void {
+        if (len(this->nulls) == 0) {
+            this->nulls = new bool[this->size];
+        }
+        this->nulls[row] = true;
+    }
+
+    // Adds another column's value to the end.
+    function append(Column from, int row): void {
+        int at = from->constant ? 0 : row;
+        bool isNull = len(from->nulls) > 0 && from->nulls[at];
+        if (isNull && len(this->nulls) == 0) {
+            this->nulls = new bool[this->size];
+        }
+        if (isNull || len(this->nulls) > 0) {
+            this->nulls[] = isNull;
+        }
+        if (this->type == Type::Double) {
+            this->doubles[] = from->doubles[at];
+        } else if (this->type->isText()) {
+            this->texts[] = from->texts[at];
+        } else {
+            this->ints[] = from->ints[at];
+        }
+        this->size++;
+    }
+
+    // Adds the first `count` values of another column.
+    function appendAll(Column from, int count): void {
+        if (from->constant || len(from->nulls) > 0 || len(this->nulls) > 0) {
+            for (int row = 0; row < count; row++) {
+                this->append(from, row);
+            }
+            return;
+        }
+        if (this->type == Type::Double) {
+            for (int row = 0; row < count; row++) {
+                this->doubles[] = from->doubles[row];
+            }
+        } else if (this->type->isText()) {
+            for (int row = 0; row < count; row++) {
+                this->texts[] = from->texts[row];
+            }
+        } else {
+            for (int row = 0; row < count; row++) {
+                this->ints[] = from->ints[row];
+            }
+        }
+        this->size += count;
+    }
+
+    // The values of the given rows, in that order.
+    function pick(int[] rows): Column {
+        if (this->constant) {
+            return this;
+        }
+        Column picked = new Column(this->type);
+        picked->size = len(rows);
+        if (this->type == Type::Double) {
+            foreach (rows as row) {
+                picked->doubles[] = this->doubles[row];
+            }
+        } else if (this->type->isText()) {
+            foreach (rows as row) {
+                picked->texts[] = this->texts[row];
+            }
+        } else {
+            foreach (rows as row) {
+                picked->ints[] = this->ints[row];
+            }
+        }
+        if (len(this->nulls) > 0) {
+            foreach (rows as row) {
+                picked->nulls[] = this->nulls[row];
+            }
+        }
+        return picked;
+    }
+
+    // The value as text, as CSV and tables show it; "" for null.
+    function text(int row): string {
+        int at = this->constant ? 0 : row;
+        if (len(this->nulls) > 0 && this->nulls[at]) {
+            return "";
+        }
+        switch (this->type) {
+            case Type::Text, Type::Json:
+                return this->texts[at];
+            case Type::Double:
+                return double_text(this->doubles[at]);
+            case Type::Bool:
+                return this->ints[at] == 1 ? "true" : "false";
+            default:
+                return to_string(this->ints[at]);
+        }
+    }
+
+    // The value as JSON.
+    function json(int row): string {
+        if (this->isNull(row)) {
+            return "null";
+        }
+        return this->type == Type::Text ? json_encode(this->texts[this->constant ? 0 : row]) : this->text(row);
+    }
+}
+
+// The shortest text that reads back as the same double. (to_string rounds to
+// six digits.)
+function double_text(double value): string {
+    return json_encode(value);
+}
+
+// Some rows: each column has (at least) `size` values.
+final class Batch {
+    function __construct(public Column[] columns, public int size) {}
+
+    function pick(int[] rows): Batch {
+        return new Batch(array_map(this->columns, fn(Column column) => column->pick(rows)), len(rows));
+    }
+
+    // Adds another batch's rows to the end.
+    function append(Batch from): void {
+        foreach (this->columns as index => column) {
+            column->appendAll(from->columns[index], from->size);
+        }
+        this->size += from->size;
+    }
+
+    static function empty(Type[] types): Batch {
+        return new Batch(array_map(types, fn(Type type) => new Column(type)), 0);
+    }
+}

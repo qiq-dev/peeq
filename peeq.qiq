@@ -1,0 +1,362 @@
+// Runs SQL on CSV and JSON files.
+//
+//   import query from "github.com/qiq-dev/peeq";
+//
+//   foreach (query("select name, age from 'users.csv' where age > 30") as row) {
+//       println(row->getString("name"), row->getInt("age"));
+//   }
+//
+// Anything that goes wrong throws QueryException, from
+// "github.com/qiq-dev/peeq/errors".
+import QueryException from "./errors";
+import Column, Type, Batch from "./column";
+import Value, Select from "./syntax";
+import parse from "./parser";
+import Source, ReadOptions from "./source";
+import Field from "./reader";
+import Answer, answer, write_answer, core_count from "./engine";
+import Format, table from "./output";
+import File, rename, unlink, dirname, basename, path_join, file_exists, is_file, is_dir, filesize from "std/file";
+import getpid from "std/os";
+
+// Runs a query and returns its rows.
+function query(string sql): Rows {
+    return new Query(sql)->run();
+}
+
+// Runs a query and writes its rows to a file, in the format its name ends
+// with: .csv, .tsv, .json, or .jsonl. Returns how many rows there are.
+function export(string sql, string path): int {
+    return new Query(sql)->writeTo(path);
+}
+
+// A file's columns, in order. This looks only at the start of the file, so
+// it's quick, but a query that reads all of it may find a column needs a
+// wider type, or in JSON, that there are more.
+function describe(string path): ColumnInfo[] {
+    Source source = new Source(path, path, new ReadOptions());
+    try {
+        return array_map(source->columns(), fn(Field field) => new ColumnInfo(field->name, field->type->value));
+    } finally {
+        source->close();
+    }
+}
+
+// A column's name, and its type: "bool", "int", "double", "text", "json",
+// or "null" if it has only nulls.
+class ColumnInfo {
+    function __construct(public string name, public string type) {}
+}
+
+// A query with values for its ? placeholders, or with options.
+//
+//   Rows users = new Query("select * from 'users.csv' where name = ?")
+//       ->bindString(name)
+//       ->run();
+final class Query {
+    private Value[] values = [];
+    private ReadOptions options;
+    private int jobs = 0;
+
+    function __construct(private string sql) {
+        this->options = new ReadOptions();
+    }
+
+    // Gives the next ? its value. Values are never pasted into the SQL, so
+    // they can't change what the query does.
+    function bindString(string value): Query {
+        this->values[] = Value::Text(value);
+        return this;
+    }
+
+    function bindInt(int value): Query {
+        this->values[] = Value::Int(value);
+        return this;
+    }
+
+    function bindDouble(double value): Query {
+        this->values[] = Value::Double(value);
+        return this;
+    }
+
+    function bindBool(bool value): Query {
+        this->values[] = Value::Bool(value);
+        return this;
+    }
+
+    function bindNull(): Query {
+        this->values[] = Value::Null;
+        return this;
+    }
+
+    // Reads the file as "csv", "tsv", "json", or "jsonl", whatever its name
+    // and contents suggest.
+    function format(string format): Query {
+        this->options->format = format;
+        return this;
+    }
+
+    // What's between a CSV file's fields. Without this, it's guessed.
+    function delimiter(string delimiter): Query {
+        this->options->delimiter = delimiter;
+        return this;
+    }
+
+    // Reads a CSV file whose first line isn't the columns' names. They're
+    // called column1, column2, and so on.
+    function noHeader(): Query {
+        this->options->header = false;
+        return this;
+    }
+
+    // How many processes to share a large file among: without this, one for
+    // each processor core.
+    function jobs(int jobs): Query {
+        if (jobs < 1) {
+            throw new InvalidArgumentException("Query::jobs: there must be at least 1, not " + to_string(jobs));
+        }
+        this->jobs = jobs;
+        return this;
+    }
+
+    // Runs the query and returns its rows, which are all kept in memory.
+    function run(): Rows {
+        Select select = parse(this->sql, this->values);
+        Source source = new Source(select->path, select->path, this->options);
+        try {
+            return new Rows(answer(select, source, this->jobCount()));
+        } finally {
+            source->close();
+        }
+    }
+
+    // Runs the query and writes its rows to a file, in `format` ("csv",
+    // "tsv", "json", or "jsonl"), or else the one its name ends with. The
+    // file is replaced once all the rows are written, so it may be the one
+    // the query reads. Returns how many rows there are.
+    function writeTo(string path, ?string format = null): int {
+        Format chosen = format == null ? Format::ofFile(path) : output_format(format);
+        if (file_exists(path) && !is_file(path)) {
+            if (is_dir(path)) {
+                throw new QueryException(path + " is a directory");
+            }
+            // Such as /dev/stdout.
+            return this->writeRows(File::open(path, "w"), chosen);
+        }
+        string unfinished = path_join(dirname(path), "." + basename(path) + ".peeq-" + to_string(getpid()));
+        File file = File::open(unfinished, "w");
+        try {
+            int rows = this->writeRows(file, chosen);
+            file->close();
+            rename(unfinished, path);
+            return rows;
+        } finally {
+            file->close();
+            if (file_exists(unfinished)) {
+                unlink(unfinished);
+            }
+        }
+    }
+
+    // Runs the query and writes its rows to standard output.
+    function print(string format): void {
+        if (format == "table") {
+            print(this->run()->toTable());
+            return;
+        }
+        this->writeRows(File::stdout(), output_format(format));
+    }
+
+    private function writeRows(File output, Format format): int {
+        Select select = parse(this->sql, this->values);
+        Source source = new Source(select->path, select->path, this->options);
+        try {
+            return write_answer(select, source, this->jobCount(), format, output);
+        } finally {
+            source->close();
+        }
+    }
+
+    private function jobCount(): int {
+        return this->jobs > 0 ? this->jobs : core_count();
+    }
+}
+
+private function output_format(string name): Format {
+    ?Format format = Format::tryFrom(name);
+    if (format == null || format == Format::Table) {
+        throw new QueryException("can't write the format '" + name + "': it's csv, tsv, json, or jsonl");
+    }
+    return format;
+}
+
+// A query's rows. foreach reads them, as often as you like.
+final class Rows implements Iterable<Row> {
+    private map[string, int] positions = {};
+    private Batch rows;
+    private string[] names;
+
+    function __construct(Answer answer) {
+        this->rows = answer->rows;
+        this->names = answer->names;
+        foreach (this->names as index => name) {
+            this->positions[name] = index;
+        }
+    }
+
+    function iterator(): Iterator<Row> {
+        return new RowsIterator(this);
+    }
+
+    // How many rows there are.
+    function count(): int {
+        return this->rows->size;
+    }
+
+    function row(int index): Row {
+        if (index < 0 || index >= this->rows->size) {
+            throw new OutOfRangeException(f"row {index} is out of range for a result of {this->rows->size} rows");
+        }
+        return new Row(this, index);
+    }
+
+    // The columns, in order.
+    function columns(): ColumnInfo[] {
+        ColumnInfo[] columns = [];
+        foreach (this->names as index => name) {
+            columns[] = new ColumnInfo(name, this->rows->columns[index]->type->value);
+        }
+        return columns;
+    }
+
+    // The rows as a JSON array of objects. json_decode makes objects of your
+    // own class of it:
+    //
+    //   User[] users = json_decode(query("select name, age from 'users.csv'")->toJson());
+    function toJson(): string {
+        string[] rows = [];
+        string[] keys = array_map(this->names, fn(string name) => json_encode(name) + ":");
+        for (int row = 0; row < this->rows->size; row++) {
+            string[] parts = [];
+            foreach (this->rows->columns as index => column) {
+                parts[] = keys[index] + column->json(row);
+            }
+            rows[] = "{" + implode(parts, ",") + "}";
+        }
+        return "[" + implode(rows, ",") + "]";
+    }
+
+    // The rows as a table to print.
+    function toTable(): string {
+        return table(this->names, this->rows);
+    }
+
+    private function column(string name): Column {
+        int position = this->positions[name] ?? -1;
+        if (position < 0) {
+            throw new QueryException("the result has no column '" + name + "'; its columns are: "
+                + implode(this->names, ", "));
+        }
+        return this->rows->columns[position];
+    }
+
+    function __cell(string name): Column {
+        return this->column(name);
+    }
+}
+
+private final class RowsIterator implements Iterator<Row> {
+    private int next = 0;
+
+    function __construct(private Rows result) {}
+
+    function hasNext(): bool {
+        return this->next < this->result->count();
+    }
+
+    function next(): Row {
+        this->next++;
+        return this->result->row(this->next - 1);
+    }
+}
+
+// One row of a result. Read a column with the method for its type: one that
+// doesn't match, or a null where the method can't return it, throws
+// QueryException.
+final class Row {
+    function __construct(private Rows result, private int index) {}
+
+    function isNull(string column): bool {
+        return this->result->__cell(column)->isNull(this->index);
+    }
+
+    function getInt(string column): int {
+        ?int value = this->getIntOrNull(column);
+        if (value == null) {
+            this->refuseNull(column);
+        }
+        return value ?? 0;
+    }
+
+    function getIntOrNull(string column): ?int {
+        Column cell = this->cell(column, "an int", fn(Type type) => type == Type::Int);
+        return cell->isNull(this->index) ? null : cell->ints[cell->constant ? 0 : this->index];
+    }
+
+    // An int column can be read as doubles too.
+    function getDouble(string column): double {
+        ?double value = this->getDoubleOrNull(column);
+        if (value == null) {
+            this->refuseNull(column);
+        }
+        return value ?? 0;
+    }
+
+    function getDoubleOrNull(string column): ?double {
+        Column cell = this->cell(column, "a double", fn(Type type) => type->isNumber());
+        if (cell->isNull(this->index)) {
+            return null;
+        }
+        return cell->type == Type::Int ? to_double(cell->ints[this->index]) : cell->doubles[this->index];
+    }
+
+    function getBool(string column): bool {
+        ?bool value = this->getBoolOrNull(column);
+        if (value == null) {
+            this->refuseNull(column);
+        }
+        return value ?? false;
+    }
+
+    function getBoolOrNull(string column): ?bool {
+        Column cell = this->cell(column, "a bool", fn(Type type) => type == Type::Bool);
+        return cell->isNull(this->index) ? null : cell->ints[this->index] == 1;
+    }
+
+    // Any column can be read as text: an object or array in JSON is its JSON
+    // text.
+    function getString(string column): string {
+        ?string value = this->getStringOrNull(column);
+        if (value == null) {
+            this->refuseNull(column);
+        }
+        return value ?? "";
+    }
+
+    function getStringOrNull(string column): ?string {
+        Column cell = this->result->__cell(column);
+        return cell->isNull(this->index) ? null : cell->text(this->index);
+    }
+
+    private function cell(string name, string what, function(Type): bool accepts): Column {
+        Column cell = this->result->__cell(name);
+        if (cell->type != Type::Null && !accepts(cell->type)) {
+            throw new QueryException(f"column '{name}' is {cell->type->value}, so it can't be read as {what}");
+        }
+        return cell;
+    }
+
+    private function refuseNull(string column): void {
+        throw new QueryException(f"column '{column}' is null in row {this->index}; use the method that ends in OrNull");
+    }
+}

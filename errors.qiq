@@ -1,0 +1,12 @@
+// What can go wrong with a query.
+
+// A query that can't be run: a mistake in the SQL, a file that can't be
+// read, or data that doesn't make sense.
+class QueryException extends RuntimeException {}
+
+// A record that can't be read, and where it starts in the file.
+private class RecordException extends RuntimeException {
+    function __construct(string message, public int position) {
+        parent::__construct(message);
+    }
+}

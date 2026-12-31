@@ -1,0 +1,198 @@
+// The peeq command: its arguments, and what it does with them.
+import QueryException from "./errors";
+import Query, Rows, ColumnInfo from "./peeq";
+import File, file_exists from "std/file";
+import preg_test from "std/regex";
+
+function usage(): string {
+    return `Usage: peeq [options] <sql>
+       peeq [options] <file>
+
+Runs SQL on a CSV or JSON file:
+
+  peeq "select country, count(*) from users.csv group by country"
+
+With just a file, shows its columns and first rows. The file can be gzipped,
+and - is standard input. Quote a file's name if it has spaces: from 'my file.csv'.
+
+  -o, --output <file>      write the rows to a file: .csv, .tsv, .json, or .jsonl
+  -f, --format <format>    how to write them: table (the default), csv, tsv,
+                           json, or jsonl
+  -i, --input <format>     what the file is, if its name and contents don't
+                           say: csv, tsv, json, or jsonl
+  -d, --delimiter <char>   what's between a CSV file's fields (default: guessed)
+      --no-header          the CSV file's first line isn't the columns' names:
+                           call them column1, column2, ...
+  -j, --jobs <count>       how many processes to use (default: one per core)
+  -h, --help               show this help
+      --version            show the version`;
+}
+
+private class UsageException extends RuntimeException {}
+
+private class Options {
+    public string[] arguments = [];
+    public string output = "";
+    public string format = "";
+    public string input = "";
+    public string delimiter = "";
+    public bool noHeader = false;
+    public int jobs = 0;
+    public bool help = false;
+    public bool version = false;
+
+    // The query, with the options that say how to read its file.
+    function query(string sql): Query {
+        Query query = new Query(sql);
+        if (this->input != "") {
+            query->format(this->input);
+        }
+        if (this->delimiter != "") {
+            query->delimiter(this->delimiter == "\\t" ? "\t" : this->delimiter);
+        }
+        if (this->noHeader) {
+            query->noHeader();
+        }
+        if (this->jobs > 0) {
+            query->jobs(this->jobs);
+        }
+        return query;
+    }
+}
+
+private function read_options(string[] args): Options {
+    Options options = new Options();
+    bool onlyArguments = false;
+    int index = 0;
+    while (index < len(args)) {
+        string name = args[index];
+        index++;
+        if (onlyArguments || name == "-" || !str_starts_with(name, "-")) {
+            options->arguments[] = name;
+            continue;
+        }
+        if (name == "--") {
+            onlyArguments = true;
+            continue;
+        }
+        // --format=csv is --format csv.
+        ?string value = null;
+        int equals = str_starts_with(name, "--") ? strpos(name, "=") : -1;
+        if (equals > 0) {
+            value = name[equals + 1:];
+            name = name[:equals];
+        }
+        if (in_array(["-o", "--output", "-f", "--format", "-i", "--input", "-d", "--delimiter", "-j",
+            "--jobs"], name)) {
+            if (value == null) {
+                if (index == len(args)) {
+                    throw new UsageException(name + " needs a value");
+                }
+                value = args[index];
+                index++;
+            }
+            string given = value ?? "";
+            if (given == "") {
+                throw new UsageException(name + " needs a value");
+            }
+            switch (name) {
+                case "-o", "--output":
+                    options->output = given;
+                case "-f", "--format":
+                    options->format = one_of(name, given, ["table", "csv", "tsv", "json", "jsonl"]);
+                case "-i", "--input":
+                    options->input = one_of(name, given, ["csv", "tsv", "json", "jsonl"]);
+                case "-d", "--delimiter":
+                    options->delimiter = given;
+                default:
+                    if (!ctype_digit(given) || len(given) > 4 || to_int(given) == 0) {
+                        throw new UsageException(name + " needs a number from 1 up, not '" + given + "'");
+                    }
+                    options->jobs = to_int(given);
+            }
+            continue;
+        }
+        if (value != null) {
+            throw new UsageException(name + " doesn't take a value");
+        }
+        switch (name) {
+            case "--no-header":
+                options->noHeader = true;
+            case "-h", "--help":
+                options->help = true;
+            case "--version":
+                options->version = true;
+            default:
+                throw new UsageException("unknown option " + name);
+        }
+    }
+    return options;
+}
+
+private function one_of(string name, string given, string[] choices): string {
+    if (!in_array(choices, strtolower(given))) {
+        throw new UsageException(name + " is " + implode(choices, ", ") + ", not '" + given + "'");
+    }
+    return strtolower(given);
+}
+
+// Runs the command, and returns its exit status: 0, 1 if the query can't be
+// run, or 2 if the arguments are wrong.
+function run(string[] args): int {
+    File errors = File::stderr();
+    try {
+        Options options = read_options(args);
+        if (options->help) {
+            println(usage());
+            return 0;
+        }
+        if (options->version) {
+            println("peeq 0.1.0");
+            return 0;
+        }
+        if (len(options->arguments) != 1) {
+            throw new UsageException(len(options->arguments) == 0 ? "give a query, or a file to look at"
+                : "give one query, in quotes, so that the shell passes it as one argument");
+        }
+        string sql = options->arguments[0];
+        if (sql == "-" || file_exists(sql)) {
+            if (options->output == "" && options->format == "") {
+                look(options, sql);
+                return 0;
+            }
+            // A file on its own is all of it, such as to convert it.
+            sql = "select * from '" + str_replace(sql, "'", "''") + "'";
+        } else if (preg_test(sql, "/^\\S+$/")) {
+            throw new QueryException(sql + ": no such file");
+        }
+        Query query = options->query(sql);
+        if (options->output != "") {
+            if (options->format == "table") {
+                throw new UsageException("--output can't write a table: use csv, tsv, json, or jsonl");
+            }
+            int rows = query->writeTo(options->output, options->format == "" ? null : options->format);
+            errors->write("wrote " + to_string(rows) + (rows == 1 ? " row to " : " rows to ") + options->output + "\n");
+        } else {
+            query->print(options->format == "" ? "table" : options->format);
+        }
+        return 0;
+    } catch (UsageException e) {
+        errors->write("peeq: " + e->getMessage() + "\nRun peeq --help for how to use it.\n");
+        return 2;
+    } catch (QueryException e) {
+        errors->write("peeq: " + e->getMessage() + "\n");
+        return 1;
+    } catch (IOException e) {
+        errors->write("peeq: " + e->getMessage() + "\n");
+        return 1;
+    }
+}
+
+// Shows a file's first rows, and its columns' types.
+private function look(Options options, string path): void {
+    Rows rows = options->query("select * from '" + str_replace(path, "'", "''") + "' limit 10")->run();
+    print(rows->toTable());
+    println();
+    string[] columns = array_map(rows->columns(), fn(ColumnInfo column) => column->name + " " + column->type);
+    println(implode(columns, ", "));
+}

@@ -1,0 +1,337 @@
+// GROUP BY, and the functions that make one value of a group's rows.
+import QueryException from "./errors";
+import Column, Type, Batch from "./column";
+
+enum Aggregate {
+    // count(*)
+    case Rows;
+    case Count;
+    case CountDistinct;
+    case Sum;
+    case Average;
+    case Min;
+    case Max;
+}
+
+// Numbers the different combinations of some columns' values, from 0, in the
+// order they're first seen.
+final class Grouper {
+    // The values of each combination.
+    public Column[] keys;
+    public int size = 0;
+    private Dictionary[] dictionaries;
+    // For more than one column: the number of each pair of the combination of
+    // the columns before one, and that one's value.
+    private map[int, int][] pairs;
+
+    function __construct(Type[] types) {
+        this->keys = array_map(types, fn(Type type) => new Column(type));
+        this->dictionaries = array_map(types, fn(Type type) => new Dictionary());
+        this->pairs = array_map(types, function(Type type): map[int, int] { return {}; });
+    }
+
+    // Each row's combination.
+    function numbers(Column[] columns, int count): int[] {
+        if (len(columns) == 0) {
+            this->size = 1;
+            return new int[count];
+        }
+        int[] numbers = this->dictionaries[0]->numbers(columns[0], count);
+        for (int index = 1; index < len(columns); index++) {
+            int[] next = this->dictionaries[index]->numbers(columns[index], count);
+            map[int, int] pairs = this->pairs[index];
+            for (int row = 0; row < count; row++) {
+                int pair = (numbers[row] << 32) | next[row];
+                int number = pairs[pair] ?? -1;
+                if (number < 0) {
+                    number = len(pairs);
+                    pairs[pair] = number;
+                }
+                numbers[row] = number;
+            }
+        }
+        for (int row = 0; row < count; row++) {
+            if (numbers[row] == this->size) {
+                foreach (this->keys as index => key) {
+                    key->append(columns[index], row);
+                }
+                this->size++;
+            }
+        }
+        return numbers;
+    }
+}
+
+// Numbers a column's different values, from 0.
+private final class Dictionary {
+    private map[string, int] texts = {};
+    private map[int, int] ints = {};
+    private map[double, int] doubles = {};
+    private int null = -1;
+    private int size = 0;
+
+    function numbers(Column column, int count): int[] {
+        int[] numbers = new int[count];
+        int step = column->constant ? 0 : 1;
+        bool nulls = len(column->nulls) > 0;
+        for (int row = 0; row < count; row++) {
+            int at = row * step;
+            int number = -1;
+            if (nulls && column->nulls[at]) {
+                number = this->null;
+                if (number < 0) {
+                    this->null = this->size;
+                }
+            } else if (column->type->isText()) {
+                number = this->texts[column->texts[at]] ?? -1;
+                if (number < 0) {
+                    this->texts[column->texts[at]] = this->size;
+                }
+            } else if (column->type == Type::Double) {
+                number = this->doubles[column->doubles[at]] ?? -1;
+                if (number < 0) {
+                    this->doubles[column->doubles[at]] = this->size;
+                }
+            } else {
+                number = this->ints[column->ints[at]] ?? -1;
+                if (number < 0) {
+                    this->ints[column->ints[at]] = this->size;
+                }
+            }
+            if (number < 0) {
+                number = this->size;
+                this->size++;
+            }
+            numbers[row] = number;
+        }
+        return numbers;
+    }
+}
+
+// One aggregate's values so far, for every group.
+final class Accumulator {
+    // How many values each group has.
+    public int[] counts = [];
+    // The sum, or the least or greatest value.
+    public int[] ints = [];
+    public double[] doubles = [];
+    public string[] texts = [];
+    // For COUNT(DISTINCT): the different pairs of a group and a value.
+    public ?Grouper distinct = null;
+
+    // `type` is the type of the values it's given.
+    function __construct(public Aggregate kind, public Type type) {
+        if (kind == Aggregate::CountDistinct) {
+            this->distinct = new Grouper([Type::Int, type]);
+        }
+    }
+
+    static function resultType(Aggregate kind, Type type): Type {
+        switch (kind) {
+            case Aggregate::Rows, Aggregate::Count, Aggregate::CountDistinct:
+                return Type::Int;
+            case Aggregate::Average:
+                return Type::Double;
+            default:
+                return type;
+        }
+    }
+
+    private function grow(int groups): void {
+        bool values = !in_array([Aggregate::Rows, Aggregate::Count, Aggregate::CountDistinct], this->kind);
+        while (len(this->counts) < groups) {
+            this->counts[] = 0;
+            if (values) {
+                if (this->type == Type::Double) {
+                    this->doubles[] = 0;
+                } else if (this->type->isText()) {
+                    this->texts[] = "";
+                } else {
+                    this->ints[] = 0;
+                }
+            }
+        }
+    }
+
+    // Adds rows, whose groups are given. There are `size` groups by now.
+    function add(int[] groups, int size, ?Column values): void {
+        this->grow(size);
+        int[] counts = this->counts;
+        if (values == null) {
+            foreach (groups as group) {
+                counts[group]++;
+            }
+            return;
+        }
+        ?Grouper distinct = this->distinct;
+        if (distinct != null) {
+            this->addDistinct(distinct, groups, values);
+            return;
+        }
+        int step = values->constant ? 0 : 1;
+        bool nulls = len(values->nulls) > 0;
+        if (this->kind == Aggregate::Count) {
+            foreach (groups as row => group) {
+                if (!nulls || !values->nulls[row * step]) {
+                    counts[group]++;
+                }
+            }
+            return;
+        }
+        bool sum = this->kind == Aggregate::Sum || this->kind == Aggregate::Average;
+        if (sum && this->type == Type::Double) {
+            double[] sums = this->doubles;
+            foreach (groups as row => group) {
+                if (!nulls || !values->nulls[row * step]) {
+                    counts[group]++;
+                    sums[group] += values->doubles[row * step];
+                }
+            }
+            return;
+        }
+        foreach (groups as row => group) {
+            int at = row * step;
+            if (nulls && values->nulls[at]) {
+                continue;
+            }
+            this->take(group, values->ints, values->doubles, values->texts, at);
+            counts[group]++;
+        }
+    }
+
+    private function addDistinct(Grouper distinct, int[] groups, Column values): void {
+        Column ofGroup = Column::sized(Type::Int, len(groups));
+        ofGroup->ints = groups;
+        int before = distinct->size;
+        distinct->numbers([ofGroup, values], len(groups));
+        for (int pair = before; pair < distinct->size; pair++) {
+            if (!distinct->keys[1]->isNull(pair)) {
+                this->counts[distinct->keys[0]->ints[pair]]++;
+            }
+        }
+    }
+
+    // Takes one more value into a group's sum, least, or greatest, before
+    // it's counted.
+    private function take(int group, int[] ints, double[] doubles, string[] texts, int at): void {
+        bool first = this->counts[group] == 0;
+        if (this->kind == Aggregate::Sum || this->kind == Aggregate::Average) {
+            if (this->type == Type::Double) {
+                this->doubles[group] += doubles[at];
+                return;
+            }
+            int value = ints[at];
+            int sum = this->ints[group] + value;
+            if ((value > 0 && sum < this->ints[group]) || (value < 0 && sum > this->ints[group])) {
+                throw new QueryException("a sum is too large for an int; use SUM(CAST(... AS double))");
+            }
+            this->ints[group] = sum;
+            return;
+        }
+        bool min = this->kind == Aggregate::Min;
+        if (this->type == Type::Double) {
+            double value = doubles[at];
+            if (first || (min ? value < this->doubles[group] : value > this->doubles[group])) {
+                this->doubles[group] = value;
+            }
+        } else if (this->type->isText()) {
+            if (first
+                || (min ? strcmp(texts[at], this->texts[group]) < 0 : strcmp(texts[at], this->texts[group]) > 0)) {
+                this->texts[group] = texts[at];
+            }
+        } else {
+            int value = ints[at];
+            if (first || (min ? value < this->ints[group] : value > this->ints[group])) {
+                this->ints[group] = value;
+            }
+        }
+    }
+
+    // Adds another accumulator's values. `groups` says which of this one's
+    // groups each of its is.
+    function merge(Accumulator other, int[] groups, int size): void {
+        this->grow(size);
+        ?Grouper theirs = other->distinct;
+        ?Grouper distinct = this->distinct;
+        if (theirs != null && distinct != null) {
+            this->addDistinct(distinct, array_map(theirs->keys[0]->ints, fn(int group) => groups[group]),
+                theirs->keys[1]);
+            return;
+        }
+        bool counting = this->kind == Aggregate::Rows || this->kind == Aggregate::Count;
+        foreach (other->counts as from => count) {
+            if (count > 0) {
+                if (!counting) {
+                    this->take(groups[from], other->ints, other->doubles, other->texts, from);
+                }
+                this->counts[groups[from]] += count;
+            }
+        }
+    }
+
+    // Each group's result.
+    function finish(int groups): Column {
+        this->grow(groups);
+        Column result = new Column(Accumulator::resultType(this->kind, this->type));
+        result->size = groups;
+        if (this->kind == Aggregate::Rows || this->kind == Aggregate::Count || this->kind == Aggregate::CountDistinct) {
+            result->ints = this->counts;
+            return result;
+        }
+        if (this->kind == Aggregate::Average) {
+            foreach (this->counts as group => count) {
+                double sum = this->type == Type::Double ? this->doubles[group] : to_double(this->ints[group]);
+                result->doubles[] = count == 0 ? 0.0 : sum / to_double(count);
+            }
+        } else {
+            result->ints = this->ints;
+            result->doubles = this->doubles;
+            result->texts = this->texts;
+        }
+        foreach (this->counts as group => count) {
+            if (count == 0) {
+                result->setNull(group);
+            }
+        }
+        return result;
+    }
+}
+
+// The groups found so far.
+final class Groups {
+    public Grouper grouper;
+
+    function __construct(Type[] keys, public Accumulator[] accumulators) {
+        this->grouper = new Grouper(keys);
+    }
+
+    // Adds rows, given their keys and each aggregate's values (null for
+    // COUNT(*)).
+    function add(Column[] keys, ?Column[] values, int count): void {
+        int[] numbers = this->grouper->numbers(keys, count);
+        foreach (this->accumulators as index => accumulator) {
+            accumulator->add(numbers, this->grouper->size, values[index]);
+        }
+    }
+
+    function merge(Groups other): void {
+        int[] numbers = this->grouper->numbers(other->grouper->keys, other->grouper->size);
+        foreach (this->accumulators as index => accumulator) {
+            accumulator->merge(other->accumulators[index], numbers, this->grouper->size);
+        }
+    }
+
+    // A row for each group: its keys, then its aggregates. Without keys,
+    // all the rows are one group, even if there are none.
+    function finish(): Batch {
+        if (len(this->grouper->keys) == 0) {
+            this->grouper->size = 1;
+        }
+        int size = this->grouper->size;
+        Column[] columns = this->grouper->keys[:];
+        foreach (this->accumulators as accumulator) {
+            columns[] = accumulator->finish(size);
+        }
+        return new Batch(columns, size);
+    }
+}

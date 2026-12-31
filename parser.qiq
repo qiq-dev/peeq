@@ -1,0 +1,461 @@
+// Parses a SELECT statement.
+import QueryException from "./errors";
+import Type from "./column";
+import Lexer, Token, TokenKind from "./lexer";
+import Select, Item, Order, Expr, Value from "./syntax";
+
+// `parameters` are the values of the query's ? placeholders, in order.
+function parse(string sql, Value[] parameters = []): Select {
+    return new Parser(sql, parameters)->select();
+}
+
+private final class Parser {
+    // Words that can't be a column's name or alias without quotes.
+    const string RESERVED = " select from where group having order limit offset and or not in like ilike between is null case when then else end as distinct by asc desc union join inner left right full cross on using true false intersect except with ";
+
+    private Token[] tokens;
+    private int at = 0;
+    private int used = 0;
+
+    function __construct(private string sql, private Value[] parameters) {
+        this->tokens = new Lexer(sql)->tokens();
+    }
+
+    function select(): Select {
+        Select select = new Select();
+        if (this->peek()->isWord("with")) {
+            throw new QueryException("WITH isn't supported");
+        }
+        this->expectWord("select");
+        select->distinct = this->takeWord("distinct");
+        while (true) {
+            select->items[] = this->item();
+            if (!this->takeSymbol(",")) {
+                break;
+            }
+        }
+        this->expectWord("from");
+        this->source(select);
+        if (this->takeWord("where")) {
+            select->where = this->expression();
+        }
+        if (this->takeWord("group")) {
+            this->expectWord("by");
+            select->groupBy = this->list();
+        }
+        if (this->takeWord("having")) {
+            select->having = this->expression();
+        }
+        if (this->takeWord("order")) {
+            this->expectWord("by");
+            while (true) {
+                select->orderBy[] = this->order();
+                if (!this->takeSymbol(",")) {
+                    break;
+                }
+            }
+        }
+        if (this->takeWord("limit")) {
+            select->limit = this->count("LIMIT");
+        }
+        if (this->takeWord("offset")) {
+            select->offset = this->count("OFFSET");
+        }
+        this->takeSymbol(";");
+        Token rest = this->peek();
+        if (rest->kind != TokenKind::End) {
+            if (rest->isWord("union") || rest->isWord("intersect") || rest->isWord("except")) {
+                throw new QueryException(strtoupper(rest->text) + " isn't supported yet");
+            }
+            this->fail("the end of the query");
+        }
+        if (this->used < len(this->parameters)) {
+            throw new QueryException(f"the query has {this->used} ? placeholder(s), but {len(this->parameters)} value(s) were given");
+        }
+        return select;
+    }
+
+    private function source(Select select): void {
+        Token token = this->peek();
+        if (token->isSymbol("(")) {
+            throw new QueryException("a query inside FROM isn't supported yet");
+        }
+        if (!in_array([TokenKind::Path, TokenKind::Text, TokenKind::Name], token->kind)) {
+            this->fail("a file");
+        }
+        this->at++;
+        select->path = token->text;
+        if (this->takeWord("as") || this->isName()) {
+            select->alias = this->name("an alias");
+        }
+        Token next = this->peek();
+        if (next->isSymbol(",") || (next->kind == TokenKind::Word
+            && in_array(["join", "inner", "left", "right", "full", "cross"], strtolower(next->text)))) {
+            throw new QueryException("joins aren't supported yet: a query reads one file");
+        }
+    }
+
+    private function item(): Item {
+        if (this->takeSymbol("*")) {
+            return new Item(Expr::Star, "*", false);
+        }
+        int start = this->peek()->start;
+        Expr value = this->expression();
+        int end = this->tokens[this->at - 1]->end;
+        if (this->takeWord("as") || this->isName()) {
+            return new Item(value, this->name("an alias"), true);
+        }
+        string name = substr(this->sql, start, end - start);
+        if (value instanceof Expr::Name(parts)) {
+            name = implode(parts, ".");
+        }
+        return new Item(value, name, false);
+    }
+
+    private function order(): Order {
+        Expr value = this->expression();
+        bool descending = this->takeWord("desc");
+        if (!descending) {
+            this->takeWord("asc");
+        }
+        bool nullsFirst = false;
+        if (this->takeWord("nulls")) {
+            nullsFirst = this->takeWord("first");
+            if (!nullsFirst) {
+                this->expectWord("last");
+            }
+        }
+        return new Order(value, descending, nullsFirst);
+    }
+
+    private function count(string clause): int {
+        Expr value = this->primary();
+        if (value instanceof Expr::Literal(literal) && literal instanceof Value::Int(number) && number >= 0) {
+            return number;
+        }
+        throw new QueryException(clause + " needs a whole number");
+    }
+
+    private function list(): Expr[] {
+        Expr[] list = [this->expression()];
+        while (this->takeSymbol(",")) {
+            list[] = this->expression();
+        }
+        return list;
+    }
+
+    private function expression(): Expr {
+        Expr left = this->conjunction();
+        while (this->takeWord("or")) {
+            left = Expr::Binary("or", left, this->conjunction());
+        }
+        return left;
+    }
+
+    private function conjunction(): Expr {
+        Expr left = this->negation();
+        while (this->takeWord("and")) {
+            left = Expr::Binary("and", left, this->negation());
+        }
+        return left;
+    }
+
+    private function negation(): Expr {
+        return this->takeWord("not") ? Expr::Unary("not", this->negation()) : this->comparison();
+    }
+
+    private function comparison(): Expr {
+        Expr left = this->sum();
+        while (true) {
+            Token token = this->peek();
+            if (token->kind == TokenKind::Symbol
+                && in_array(["=", "==", "<>", "!=", "<", "<=", ">", ">="], token->text)) {
+                this->at++;
+                string op = token->text == "==" ? "=" : token->text == "!=" ? "<>" : token->text;
+                left = Expr::Binary(op, left, this->sum());
+            } else if (this->takeWord("is")) {
+                bool not = this->takeWord("not");
+                this->expectWord("null");
+                left = negate(Expr::Unary("is null", left), not);
+            } else {
+                bool not = token->isWord("not");
+                if (not) {
+                    this->at++;
+                }
+                if (this->takeWord("like")) {
+                    left = negate(Expr::Binary("like", left, this->sum()), not);
+                } else if (this->takeWord("ilike")) {
+                    left = negate(Expr::Binary("ilike", left, this->sum()), not);
+                } else if (this->takeWord("between")) {
+                    Expr low = this->sum();
+                    this->expectWord("and");
+                    Expr high = this->sum();
+                    left = negate(Expr::Binary("and", Expr::Binary(">=", left, low),
+                        Expr::Binary("<=", left, high)), not);
+                } else if (this->takeWord("in")) {
+                    this->expectSymbol("(");
+                    this->refuseSubquery();
+                    Expr[] values = this->list();
+                    this->expectSymbol(")");
+                    left = negate(Expr::OneOf(left, values), not);
+                } else {
+                    if (not) {
+                        this->fail("LIKE, IN, or BETWEEN");
+                    }
+                    return left;
+                }
+            }
+        }
+    }
+
+    private function sum(): Expr {
+        Expr left = this->product();
+        while (this->peek()->isSymbol("+") || this->peek()->isSymbol("-") || this->peek()->isSymbol("||")) {
+            string op = this->take()->text;
+            left = Expr::Binary(op, left, this->product());
+        }
+        return left;
+    }
+
+    private function product(): Expr {
+        Expr left = this->unary();
+        while (this->peek()->isSymbol("*") || this->peek()->isSymbol("/") || this->peek()->isSymbol("%")) {
+            string op = this->take()->text;
+            left = Expr::Binary(op, left, this->unary());
+        }
+        return left;
+    }
+
+    private function unary(): Expr {
+        if (this->takeSymbol("+")) {
+            return this->unary();
+        }
+        if (!this->takeSymbol("-")) {
+            return this->primary();
+        }
+        Expr operand = this->unary();
+        if (operand instanceof Expr::Literal(value)) {
+            if (value instanceof Value::Int(number)) {
+                return Expr::Literal(Value::Int(-number));
+            }
+            if (value instanceof Value::Double(number)) {
+                return Expr::Literal(Value::Double(-number));
+            }
+        }
+        return Expr::Unary("-", operand);
+    }
+
+    private function primary(): Expr {
+        Token token = this->peek();
+        if (token->kind == TokenKind::End) {
+            this->fail("a value");
+        }
+        this->at++;
+        switch (token->kind) {
+            case TokenKind::Text:
+                return Expr::Literal(Value::Text(token->text));
+            case TokenKind::Number:
+                return Expr::Literal(number_value(token->text));
+            case TokenKind::Name:
+                return this->column(token->text);
+            case TokenKind::Symbol:
+                if (token->text == "(") {
+                    this->refuseSubquery();
+                    Expr inner = this->expression();
+                    this->expectSymbol(")");
+                    return inner;
+                }
+                if (token->text == "?") {
+                    if (this->used == len(this->parameters)) {
+                        throw new QueryException("the query has more ? placeholders than the values it was given");
+                    }
+                    this->used++;
+                    return Expr::Literal(this->parameters[this->used - 1]);
+                }
+            case TokenKind::Word:
+                string word = strtolower(token->text);
+                switch (word) {
+                    case "null":
+                        return Expr::Literal(Value::Null);
+                    case "true", "false":
+                        return Expr::Literal(Value::Bool(word == "true"));
+                    case "case":
+                        return this->when();
+                    default:
+                }
+                if (this->peek()->isSymbol("(") && !is_reserved(word)) {
+                    this->at++;
+                    return word == "cast" ? this->cast() : this->call(word);
+                }
+                if (!is_reserved(word)) {
+                    return this->column(token->text);
+                }
+            default:
+        }
+        this->at--;
+        this->fail("a value");
+        return Expr::Star;
+    }
+
+    private function column(string first): Expr {
+        string[] parts = [first];
+        while (this->takeSymbol(".")) {
+            Token part = this->take();
+            if (part->kind != TokenKind::Word && part->kind != TokenKind::Name) {
+                this->at--;
+                this->fail("a column's name");
+            }
+            parts[] = part->text;
+        }
+        return Expr::Name(parts);
+    }
+
+    // The arguments of a function, after its (.
+    private function call(string name): Expr {
+        if (this->takeSymbol(")")) {
+            return Expr::Call(name, [], false);
+        }
+        if (this->takeSymbol("*")) {
+            this->expectSymbol(")");
+            return Expr::Call(name, [Expr::Star], false);
+        }
+        bool distinct = this->takeWord("distinct");
+        Expr[] arguments = this->list();
+        this->expectSymbol(")");
+        if (this->peek()->isWord("over")) {
+            throw new QueryException("window functions (OVER) aren't supported yet");
+        }
+        return Expr::Call(name, arguments, distinct);
+    }
+
+    private function cast(): Expr {
+        Expr operand = this->expression();
+        this->expectWord("as");
+        string name = strtolower(this->take()->text);
+        ?Type type = null;
+        switch (name) {
+            case "int", "integer", "bigint":
+                type = Type::Int;
+            case "double", "float", "real", "decimal", "numeric":
+                type = Type::Double;
+            case "text", "varchar", "string", "char":
+                type = Type::Text;
+            case "bool", "boolean":
+                type = Type::Bool;
+            default:
+        }
+        if (type == null) {
+            throw new QueryException("CAST can make an int, double, text, or bool, not '" + name + "'");
+        }
+        this->expectSymbol(")");
+        return Expr::Cast(operand, type);
+    }
+
+    private function when(): Expr {
+        // CASE x WHEN 1 THEN ... is CASE WHEN x = 1 THEN ...
+        ?Expr subject = this->peek()->isWord("when") ? null : this->expression();
+        Expr[] conditions = [];
+        Expr[] results = [];
+        while (this->takeWord("when")) {
+            Expr condition = this->expression();
+            conditions[] = subject == null ? condition : Expr::Binary("=", subject, condition);
+            this->expectWord("then");
+            results[] = this->expression();
+        }
+        if (len(conditions) == 0) {
+            this->fail("WHEN");
+        }
+        ?Expr otherwise = null;
+        if (this->takeWord("else")) {
+            otherwise = this->expression();
+        }
+        this->expectWord("end");
+        return Expr::When(conditions, results, otherwise);
+    }
+
+    private function refuseSubquery(): void {
+        if (this->peek()->isWord("select")) {
+            throw new QueryException("a query inside another isn't supported yet");
+        }
+    }
+
+    private function peek(): Token {
+        return this->tokens[this->at];
+    }
+
+    private function take(): Token {
+        Token token = this->tokens[this->at];
+        if (token->kind == TokenKind::End) {
+            this->fail("more");
+        }
+        this->at++;
+        return token;
+    }
+
+    private function takeWord(string keyword): bool {
+        if (this->peek()->isWord(keyword)) {
+            this->at++;
+            return true;
+        }
+        return false;
+    }
+
+    private function takeSymbol(string symbol): bool {
+        if (this->peek()->isSymbol(symbol)) {
+            this->at++;
+            return true;
+        }
+        return false;
+    }
+
+    private function expectWord(string keyword): void {
+        if (!this->takeWord(keyword)) {
+            this->fail(strtoupper(keyword));
+        }
+    }
+
+    private function expectSymbol(string symbol): void {
+        if (!this->takeSymbol(symbol)) {
+            this->fail("'" + symbol + "'");
+        }
+    }
+
+    // Whether the next token can be an alias.
+    private function isName(): bool {
+        Token token = this->peek();
+        return token->kind == TokenKind::Name
+            || (token->kind == TokenKind::Word && !is_reserved(strtolower(token->text)));
+    }
+
+    private function name(string what): string {
+        if (!this->isName()) {
+            this->fail(what);
+        }
+        return this->take()->text;
+    }
+
+    private function fail(string expected): void {
+        Token token = this->peek();
+        string after = this->at == 0 ? "" : " after " + this->tokens[this->at - 1]->describe();
+        throw new QueryException("expected " + expected + after + ", not " + token->describe());
+    }
+}
+
+private function is_reserved(string word): bool {
+    return str_contains(Parser::RESERVED, " " + word + " ");
+}
+
+private function negate(Expr value, bool not): Expr {
+    return not ? Expr::Unary("not", value) : value;
+}
+
+private function number_value(string text): Value {
+    try {
+        if (ctype_digit(text)) {
+            return Value::Int(to_int(text));
+        }
+        return Value::Double(to_double(text));
+    } catch (Exception e) {
+        throw new QueryException("'" + text + "' isn't a number that fits");
+    }
+}

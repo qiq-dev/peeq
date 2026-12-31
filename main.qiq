@@ -1,0 +1,5 @@
+// peeq: SQL for CSV and JSON files.
+import run from "./cli";
+import argv, exit from "std/os";
+
+exit(run(argv()[1:]));

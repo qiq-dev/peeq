@@ -1,0 +1,39 @@
+// The part of a file that's being read.
+
+final class Window {
+    const int CHUNK = 524288;
+
+    public byte[] data = [];
+    // Where data[0] is in the file.
+    public int base = 0;
+    // Whether the file ends where `data` does.
+    public bool ended = false;
+
+    // `read` gives the next bytes, up to a length, and none at the end.
+    function __construct(private function(int): byte[] read, int base = 0) {
+        this->base = base;
+    }
+
+    // Reads more, dropping what's before `from`, which becomes data[0]. A
+    // line break is added at the end of the file if it has none, so that
+    // every line has one.
+    function more(int from): void {
+        int kept = len(this->data) - from;
+        // Doubling, so that a very long record isn't copied too often.
+        byte[] next = this->read(kept > Window::CHUNK ? kept : Window::CHUNK);
+        if (kept > 0) {
+            byte[] carry = this->data[from:];
+            array_splice(carry, kept, 0, next);
+            this->data = carry;
+        } else {
+            this->data = next;
+        }
+        this->base += from;
+        if (len(next) == 0) {
+            this->ended = true;
+            if (kept > 0 && this->data[kept - 1] != 10) {
+                this->data[] = 10;
+            }
+        }
+    }
+}

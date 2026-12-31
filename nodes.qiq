@@ -1,0 +1,554 @@
+// Expressions, ready to work out: each node turns some rows into a column.
+import QueryException from "./errors";
+import Column, Type, Batch, double_text from "./column";
+import RegexMatch, preg_test, preg_quote from "std/regex";
+import floor, ceil, round, is_finite, add_exact, sub_exact, mul_exact, abs from "std/math";
+
+abstract class Node {
+    function __construct(public Type type) {}
+
+    // The value for each row.
+    abstract function eval(Batch batch): Column;
+}
+
+final class SlotNode extends Node {
+    function __construct(Type type, private int index) {
+        parent::__construct(type);
+    }
+
+    function eval(Batch batch): Column {
+        return batch->columns[this->index];
+    }
+}
+
+final class ConstantNode extends Node {
+    function __construct(public Column value) {
+        parent::__construct(value->type);
+    }
+
+    function eval(Batch batch): Column {
+        return this->value;
+    }
+}
+
+// A column to put `count` values in that depend on the given ones: null
+// where any of them is. If they're all constants, so is it.
+private function result_for(Type type, Column[] inputs, int count): Column {
+    bool constant = array_all(inputs, fn(Column input) => input->constant);
+    Column result = Column::sized(type, constant ? 1 : count);
+    result->constant = constant;
+    foreach (inputs as input) {
+        if (len(input->nulls) > 0) {
+            if (len(result->nulls) == 0) {
+                result->nulls = new bool[result->size];
+            }
+            for (int row = 0; row < result->size; row++) {
+                if (input->nulls[input->constant ? 0 : row]) {
+                    result->nulls[row] = true;
+                }
+            }
+        }
+    }
+    return result;
+}
+
+final class ArithmeticNode extends Node {
+    function __construct(Type type, private string op, private Node left, private Node right) {
+        parent::__construct(type);
+    }
+
+    function eval(Batch batch): Column {
+        Column a = this->left->eval(batch);
+        Column b = this->right->eval(batch);
+        Column result = result_for(this->type, [a, b], batch->size);
+        int aStep = a->constant ? 0 : 1;
+        int bStep = b->constant ? 0 : 1;
+        int size = result->size;
+        if (this->type == Type::Int) {
+            this->ints(a->ints, aStep, b->ints, bStep, result);
+            return result;
+        }
+        double[] x = a->doubles;
+        double[] y = b->doubles;
+        double[] z = result->doubles;
+        switch (this->op) {
+            case "+":
+                for (int row = 0; row < size; row++) {
+                    z[row] = x[row * aStep] + y[row * bStep];
+                }
+            case "-":
+                for (int row = 0; row < size; row++) {
+                    z[row] = x[row * aStep] - y[row * bStep];
+                }
+            case "*":
+                for (int row = 0; row < size; row++) {
+                    z[row] = x[row * aStep] * y[row * bStep];
+                }
+            case "/":
+                for (int row = 0; row < size; row++) {
+                    z[row] = x[row * aStep] / y[row * bStep];
+                }
+            default:
+                for (int row = 0; row < size; row++) {
+                    double divisor = y[row * bStep];
+                    double dividend = x[row * aStep];
+                    double times = dividend / divisor;
+                    z[row] = dividend - (times < 0.0 ? ceil(times) : floor(times)) * divisor;
+                }
+        }
+        // Dividing by zero, and results too large for a double, are null.
+        for (int row = 0; row < size; row++) {
+            if (!is_finite(z[row])) {
+                z[row] = 0;
+                result->setNull(row);
+            }
+        }
+        return result;
+    }
+
+    private function ints(int[] x, int xStep, int[] y, int yStep, Column result): void {
+        for (int row = 0; row < result->size; row++) {
+            if (result->isNull(row)) {
+                continue;
+            }
+            int a = x[row * xStep];
+            int b = y[row * yStep];
+            try {
+                switch (this->op) {
+                    case "+":
+                        result->ints[row] = add_exact(a, b);
+                    case "-":
+                        result->ints[row] = sub_exact(a, b);
+                    case "*":
+                        result->ints[row] = mul_exact(a, b);
+                    default:
+                        if (b == 0) {
+                            result->setNull(row);
+                        } else {
+                            result->ints[row] = a % b;
+                        }
+                }
+            } catch (ArithmeticException e) {
+                throw new QueryException(f"{a} {this->op} {b} is too large for an int; CAST one of them AS double");
+            }
+        }
+    }
+}
+
+final class CompareNode extends Node {
+    // The result when the left side is less, equal, and greater.
+    private int less;
+    private int equal;
+    private int greater;
+
+    function __construct(string op, private Node left, private Node right) {
+        parent::__construct(Type::Bool);
+        this->less = in_array(["<", "<=", "<>"], op) ? 1 : 0;
+        this->equal = in_array(["=", "<=", ">="], op) ? 1 : 0;
+        this->greater = in_array([">", ">=", "<>"], op) ? 1 : 0;
+    }
+
+    function eval(Batch batch): Column {
+        Column a = this->left->eval(batch);
+        Column b = this->right->eval(batch);
+        Column result = result_for(Type::Bool, [a, b], batch->size);
+        int aStep = a->constant ? 0 : 1;
+        int bStep = b->constant ? 0 : 1;
+        int less = this->less;
+        int equal = this->equal;
+        int greater = this->greater;
+        int[] z = result->ints;
+        int size = result->size;
+        if (a->type == Type::Double) {
+            double[] x = a->doubles;
+            double[] y = b->doubles;
+            for (int row = 0; row < size; row++) {
+                double p = x[row * aStep];
+                double q = y[row * bStep];
+                z[row] = p < q ? less : p == q ? equal : greater;
+            }
+        } else if (a->type->isText()) {
+            string[] x = a->texts;
+            string[] y = b->texts;
+            if (less == greater) {
+                for (int row = 0; row < size; row++) {
+                    z[row] = x[row * aStep] == y[row * bStep] ? equal : less;
+                }
+            } else {
+                for (int row = 0; row < size; row++) {
+                    int order = strcmp(x[row * aStep], y[row * bStep]);
+                    z[row] = order < 0 ? less : order == 0 ? equal : greater;
+                }
+            }
+        } else {
+            int[] x = a->ints;
+            int[] y = b->ints;
+            for (int row = 0; row < size; row++) {
+                int p = x[row * aStep];
+                int q = y[row * bStep];
+                z[row] = p < q ? less : p == q ? equal : greater;
+            }
+        }
+        return result;
+    }
+}
+
+// AND and OR, where null means unknown: false AND null is false, but
+// true AND null is null.
+final class LogicNode extends Node {
+    // The value that decides the result whatever the other one is.
+    private int decisive;
+
+    function __construct(bool isAnd, private Node left, private Node right) {
+        parent::__construct(Type::Bool);
+        this->decisive = isAnd ? 0 : 1;
+    }
+
+    function eval(Batch batch): Column {
+        Column a = this->left->eval(batch);
+        Column b = this->right->eval(batch);
+        bool constant = a->constant && b->constant;
+        Column result = Column::sized(Type::Bool, constant ? 1 : batch->size);
+        result->constant = constant;
+        int decisive = this->decisive;
+        int aStep = a->constant ? 0 : 1;
+        int bStep = b->constant ? 0 : 1;
+        bool nulls = len(a->nulls) > 0 || len(b->nulls) > 0;
+        for (int row = 0; row < result->size; row++) {
+            bool aDecides = a->ints[row * aStep] == decisive;
+            bool bDecides = b->ints[row * bStep] == decisive;
+            if (nulls) {
+                bool aNull = a->isNull(row);
+                bool bNull = b->isNull(row);
+                aDecides = aDecides && !aNull;
+                bDecides = bDecides && !bNull;
+                if (!aDecides && !bDecides && (aNull || bNull)) {
+                    result->setNull(row);
+                    continue;
+                }
+            }
+            result->ints[row] = aDecides || bDecides ? decisive : 1 - decisive;
+        }
+        return result;
+    }
+}
+
+final class NotNode extends Node {
+    function __construct(private Node operand) {
+        parent::__construct(Type::Bool);
+    }
+
+    function eval(Batch batch): Column {
+        Column a = this->operand->eval(batch);
+        Column result = result_for(Type::Bool, [a], batch->size);
+        for (int row = 0; row < result->size; row++) {
+            result->ints[row] = 1 - a->ints[row];
+        }
+        return result;
+    }
+}
+
+final class IsNullNode extends Node {
+    function __construct(private Node operand) {
+        parent::__construct(Type::Bool);
+    }
+
+    function eval(Batch batch): Column {
+        Column a = this->operand->eval(batch);
+        Column result = Column::sized(Type::Bool, a->constant ? 1 : batch->size);
+        result->constant = a->constant;
+        foreach (a->nulls as row => isNull) {
+            if (row < result->size && isNull) {
+                result->ints[row] = 1;
+            }
+        }
+        return result;
+    }
+}
+
+// Whether a value is one of several constants of its type.
+final class OneOfNode extends Node {
+    private map[string, bool] texts = {};
+    private map[int, bool] ints = {};
+    private map[double, bool] doubles = {};
+    // If one of the values is null, a value that isn't found might be it.
+    private bool hasNull = false;
+
+    function __construct(private Node operand, Column[] values) {
+        parent::__construct(Type::Bool);
+        foreach (values as value) {
+            if (value->isNull(0)) {
+                this->hasNull = true;
+            } else if (value->type->isText()) {
+                this->texts[value->texts[0]] = true;
+            } else if (value->type == Type::Double) {
+                this->doubles[value->doubles[0]] = true;
+            } else {
+                this->ints[value->ints[0]] = true;
+            }
+        }
+    }
+
+    function eval(Batch batch): Column {
+        Column a = this->operand->eval(batch);
+        Column result = result_for(Type::Bool, [a], batch->size);
+        for (int row = 0; row < result->size; row++) {
+            if (result->isNull(row)) {
+                continue;
+            }
+            bool found = a->type->isText() ? map_key_exists(this->texts, a->texts[row])
+                : a->type == Type::Double ? map_key_exists(this->doubles, a->doubles[row])
+                : map_key_exists(this->ints, a->ints[row]);
+            if (found) {
+                result->ints[row] = 1;
+            } else if (this->hasNull) {
+                result->setNull(row);
+            }
+        }
+        return result;
+    }
+}
+
+final class LikeNode extends Node {
+    // The last pattern used, as a regular expression.
+    private string pattern = "";
+    private string regex = "";
+
+    function __construct(private Node text, private Node like, private bool ignoreCase) {
+        parent::__construct(Type::Bool);
+    }
+
+    function eval(Batch batch): Column {
+        Column a = this->text->eval(batch);
+        Column b = this->like->eval(batch);
+        Column result = result_for(Type::Bool, [a, b], batch->size);
+        for (int row = 0; row < result->size; row++) {
+            if (!result->isNull(row)) {
+                result->ints[row] = this->matches(a->texts[a->constant ? 0 : row],
+                    b->texts[b->constant ? 0 : row]) ? 1 : 0;
+            }
+        }
+        return result;
+    }
+
+    private function matches(string text, string pattern): bool {
+        if (this->regex == "" || pattern != this->pattern) {
+            this->pattern = pattern;
+            string[] parts = [];
+            foreach (str_split(pattern) as character) {
+                parts[] = character == "%" ? ".*" : character == "_" ? "." : preg_quote(character, "/");
+            }
+            this->regex = "/^" + implode(parts, "") + "\\z/s" + (this->ignoreCase ? "i" : "");
+        }
+        // The common patterns are quicker without a regular expression.
+        if (!this->ignoreCase && !str_contains(pattern, "_")) {
+            int percents = len(pattern) - len(str_replace(pattern, "%", ""));
+            if (percents == 0) {
+                return text == pattern;
+            }
+            if (percents == 1 && str_ends_with(pattern, "%")) {
+                return str_starts_with(text, pattern[:-1]);
+            }
+            if (percents == 1 && str_starts_with(pattern, "%")) {
+                return str_ends_with(text, pattern[1:]);
+            }
+            if (percents == 2 && len(pattern) > 2 && str_starts_with(pattern, "%") && str_ends_with(pattern, "%")) {
+                return str_contains(text, pattern[1:-1]);
+            }
+        }
+        return preg_test(text, this->regex);
+    }
+}
+
+final class WhenNode extends Node {
+    function __construct(Type type, private Node[] conditions, private Node[] results) {
+        parent::__construct(type);
+    }
+
+    // `results` has one more than `conditions`: what it is otherwise.
+    function eval(Batch batch): Column {
+        Column[] conditions = array_map(this->conditions, fn(Node node) => node->eval(batch));
+        Column[] results = array_map(this->results, fn(Node node) => node->eval(batch));
+        Column result = new Column(this->type);
+        for (int row = 0; row < batch->size; row++) {
+            int chosen = 0;
+            while (chosen < len(conditions)) {
+                Column condition = conditions[chosen];
+                if (condition->ints[condition->constant ? 0 : row] == 1 && !condition->isNull(row)) {
+                    break;
+                }
+                chosen++;
+            }
+            result->append(results[chosen], row);
+        }
+        return result;
+    }
+}
+
+final class CoalesceNode extends Node {
+    function __construct(Type type, private Node[] choices) {
+        parent::__construct(type);
+    }
+
+    function eval(Batch batch): Column {
+        Column[] choices = array_map(this->choices, fn(Node node) => node->eval(batch));
+        Column result = new Column(this->type);
+        for (int row = 0; row < batch->size; row++) {
+            int chosen = 0;
+            while (chosen < len(choices) - 1 && choices[chosen]->isNull(row)) {
+                chosen++;
+            }
+            result->append(choices[chosen], row);
+        }
+        return result;
+    }
+}
+
+// A value as another type, or null if it doesn't make sense as one.
+final class CastNode extends Node {
+    function __construct(Type type, private Node operand) {
+        parent::__construct(type);
+    }
+
+    function eval(Batch batch): Column {
+        Column a = this->operand->eval(batch);
+        Column result = result_for(this->type, [a], batch->size);
+        if (a->type == Type::Int && this->type == Type::Double) {
+            for (int row = 0; row < result->size; row++) {
+                result->doubles[row] = to_double(a->ints[row]);
+            }
+            return result;
+        }
+        for (int row = 0; row < result->size; row++) {
+            if (result->isNull(row)) {
+                continue;
+            }
+            try {
+                switch (this->type) {
+                    case Type::Int:
+                        result->ints[row] = a->type == Type::Double ? double_to_int(a->doubles[row])
+                            : a->type->isText() ? to_int(trim(a->texts[row])) : a->ints[row];
+                    case Type::Double:
+                        result->doubles[row] = a->type->isText() ? to_double(trim(a->texts[row])) : to_double(a->ints[row]);
+                        if (!is_finite(result->doubles[row])) {
+                            result->doubles[row] = 0;
+                            result->setNull(row);
+                        }
+                    case Type::Bool:
+                        if (a->type->isText()) {
+                            string text = strtolower(trim(a->texts[row]));
+                            if (text == "true" || text == "1") {
+                                result->ints[row] = 1;
+                            } else if (text != "false" && text != "0") {
+                                result->setNull(row);
+                            }
+                        } else {
+                            result->ints[row] = a->type == Type::Double ? (a->doubles[row] != 0.0 ? 1 : 0)
+                                : a->ints[row] != 0 ? 1 : 0;
+                        }
+                    default:
+                        result->texts[row] = a->text(row);
+                }
+            } catch (Exception e) {
+                result->setNull(row);
+            }
+        }
+        return result;
+    }
+}
+
+// The int a double rounds to. Throws if there's none.
+private function double_to_int(double value): int {
+    double whole = round(value);
+    if (abs(whole) >= 9.2e18) {
+        throw new OutOfRangeException("too large for an int");
+    }
+    return to_int(whole);
+}
+
+// A function that is null when any of its arguments is.
+final class FunctionNode extends Node {
+    function __construct(Type type, private string name, private Node[] arguments) {
+        parent::__construct(type);
+    }
+
+    function eval(Batch batch): Column {
+        Column[] arguments = array_map(this->arguments, fn(Node node) => node->eval(batch));
+        Column result = result_for(this->type, arguments, batch->size);
+        for (int row = 0; row < result->size; row++) {
+            if (!result->isNull(row)) {
+                this->apply(arguments, row, result);
+            }
+        }
+        return result;
+    }
+
+    private function apply(Column[] arguments, int row, Column result): void {
+        Column first = arguments[0];
+        int at = first->constant ? 0 : row;
+        switch (this->name) {
+            case "||":
+                result->texts[row] = first->text(row) + arguments[1]->text(row);
+            case "lower":
+                result->texts[row] = strtolower(first->texts[at]);
+            case "upper":
+                result->texts[row] = strtoupper(first->texts[at]);
+            case "trim":
+                result->texts[row] = trim(first->texts[at], " ");
+            case "length":
+                result->ints[row] = len(first->texts[at]);
+            case "replace":
+                string search = arguments[1]->text(row);
+                result->texts[row] = search == "" ? first->texts[at]
+                    : str_replace(first->texts[at], search, arguments[2]->text(row));
+            case "substr":
+                // Counts from 1; the part before the text counts towards the
+                // length, as in other databases.
+                int from = int_at(arguments[1], row) - 1;
+                int length = len(first->texts[at]);
+                int to = length;
+                if (len(arguments) > 2) {
+                    int count = int_at(arguments[2], row);
+                    if (count < 0) {
+                        throw new QueryException("substr needs a length of 0 or more");
+                    }
+                    to = from > length - count ? length : from + count;
+                }
+                result->texts[row] = to <= 0 || from >= length ? "" : first->texts[at][(from < 0 ? 0 : from):to];
+            case "regexp_matches":
+                try {
+                    result->ints[row] = preg_test(first->texts[at],
+                        "~" + str_replace(arguments[1]->text(row), "~", "\\x7e") + "~D")
+                        ? 1 : 0;
+                } catch (RegexException e) {
+                    throw new QueryException("regexp_matches: " + e->getMessage());
+                }
+            case "abs":
+                if (first->type == Type::Double) {
+                    result->doubles[row] = abs(first->doubles[at]);
+                } else {
+                    int value = first->ints[at];
+                    result->ints[row] = value < 0 ? -value : value;
+                }
+            case "floor":
+                result->doubles[row] = floor(first->doubles[at]);
+            case "ceil":
+                result->doubles[row] = ceil(first->doubles[at]);
+            case "round":
+                int places = len(arguments) > 1 ? int_at(arguments[1], row) : 0;
+                result->doubles[row] = round(first->doubles[at], places < -300 ? -300 : places > 300 ? 300 : places);
+            case "-":
+                if (first->type == Type::Double) {
+                    result->doubles[row] = -first->doubles[at];
+                } else {
+                    result->ints[row] = -first->ints[at];
+                }
+            default:
+                throw new LogicException("no function " + this->name);
+        }
+    }
+}
+
+private function int_at(Column column, int row): int {
+    return column->ints[column->constant ? 0 : row];
+}
