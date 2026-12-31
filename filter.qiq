@@ -3,13 +3,24 @@
 import Column, Type, Batch from "./column";
 import Node, Range from "./nodes";
 import Field from "./reader";
+import all_rows from "./sort";
 
 final class Filter {
     // `slots` are the columns that the condition uses, out of `width`.
-    function __construct(private Node where, private int[] slots, private int width) {}
+    function __construct(private ?Node where, private int[] slots, private int width, private ?Cutoff cutoff) {}
+
+    // Whether there's anything to leave out.
+    function active(): bool {
+        return this->where != null || this->cutting() != null;
+    }
+
+    private function cutting(): ?Cutoff {
+        ?Cutoff cutoff = this->cutoff;
+        return cutoff != null && cutoff->active ? cutoff : null;
+    }
 
     function uses(Field field): bool {
-        return in_array(this->slots, field->slot);
+        return in_array(this->slots, field->slot) || this->cutting()?->slot == field->slot;
     }
 
     // Whether the condition may be true for some row, going by the lowest
@@ -19,12 +30,98 @@ final class Filter {
         foreach (fields as index => field) {
             slots[field->slot] = ranges[index];
         }
-        return this->where->mayHold(slots);
+        ?Cutoff cutoff = this->cutting();
+        if (cutoff != null && !cutoff->mayHold(slots[cutoff->slot])) {
+            return false;
+        }
+        return this->where?->mayHold(slots) ?? true;
     }
 
     // The rows for which it's true. Only the columns it uses are needed.
     function rows(Field[] fields, Column[] columns, int size): int[] {
-        return true_rows(this->where, spread(new Batch(columns, size), fields, this->width));
+        ?Cutoff cutoff = this->cutting();
+        int[] rows = [];
+        if (cutoff != null) {
+            foreach (fields as index => field) {
+                if (field->slot == cutoff->slot) {
+                    rows = cutoff->rows(columns[index], size);
+                }
+            }
+        }
+        ?Node where = this->where;
+        if (where == null || (cutoff != null && len(rows) == 0)) {
+            return rows;
+        }
+        int[] matching = true_rows(where, spread(new Batch(columns, size), fields, this->width));
+        if (cutoff == null || len(rows) == size) {
+            return matching;
+        }
+        bool[] near = new bool[size];
+        foreach (rows as row) {
+            near[row] = true;
+        }
+        return array_filter(matching, fn(int row) => near[row]);
+    }
+}
+
+// For ORDER BY with LIMIT: once there are enough rows, others only matter if
+// they'd go before the last of those.
+final class Cutoff {
+    public bool active = false;
+    private bool isDouble = false;
+    private int whole = 0;
+    private double real = 0;
+
+    function __construct(public int slot, private bool descending, private bool nullsFirst) {}
+
+    function reset(): void {
+        this->active = false;
+    }
+
+    // Rows have to go before the one with this value, or be equal to it.
+    function set(Column column, int row): void {
+        this->active = !column->isNull(row) && (column->type == Type::Int || column->type == Type::Double);
+        this->isDouble = column->type == Type::Double;
+        if (this->active && this->isDouble) {
+            this->real = column->doubles[row];
+        } else if (this->active) {
+            this->whole = column->ints[row];
+        }
+    }
+
+    function mayHold(?Range range): bool {
+        if (range == null || this->nullsFirst) {
+            return true;
+        }
+        if (range->none) {
+            return false;
+        }
+        if (this->isDouble) {
+            return this->descending ? range->high->doubles[0] >= this->real : range->low->doubles[0] <= this->real;
+        }
+        return this->descending ? range->high->ints[0] >= this->whole : range->low->ints[0] <= this->whole;
+    }
+
+    function rows(Column column, int size): int[] {
+        int[] rows = [];
+        if (column->constant) {
+            return all_rows(size);
+        }
+        bool nulls = len(column->nulls) > 0;
+        for (int row = 0; row < size; row++) {
+            bool near = false;
+            if (nulls && column->nulls[row]) {
+                near = this->nullsFirst;
+            } else if (this->isDouble) {
+                near = this->descending ? column->doubles[row] >= this->real : column->doubles[row] <= this->real;
+            } else {
+                near = this->descending ? column->ints[row] >= this->whole : column->ints[row] <= this->whole;
+            }
+            if (near) {
+                rows[] = row;
+            }
+        }
+        return rows;
     }
 }
 

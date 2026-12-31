@@ -44,6 +44,12 @@ final class Column {
     public int size = 0;
     // The same value for every row, stored once.
     public bool constant = false;
+    // For text from a Parquet file that numbers its different values: each
+    // row's number, those values, and a number that tells them from others
+    // of the same column.
+    public int[] codes = [];
+    public string[] choices = [];
+    public int choicesId = -1;
 
     function __construct(public Type type) {}
 
@@ -102,6 +108,33 @@ final class Column {
 
     // Adds the first `count` values of another column.
     function appendAll(Column from, int count): void {
+        if (this->size == 0 && !from->constant) {
+            if (this->type == Type::Double) {
+                this->doubles = from->doubles[:count];
+            } else if (this->type->isText()) {
+                this->texts = from->texts[:count];
+            } else {
+                this->ints = from->ints[:count];
+            }
+            this->nulls = len(from->nulls) > 0 ? from->nulls[ : count]: [];
+            this->size = count;
+            return;
+        }
+        if (count > 4096 && !from->constant && len(from->nulls) == 0 && len(this->nulls) == 0) {
+            // Many at once.
+            if (this->type == Type::Double) {
+                array_splice(this->doubles, len(this->doubles), 0,
+                    count == len(from->doubles) ? from->doubles : from->doubles[:count]);
+            } else if (this->type->isText()) {
+                array_splice(this->texts, len(this->texts), 0,
+                    count == len(from->texts) ? from->texts : from->texts[:count]);
+            } else {
+                array_splice(this->ints, len(this->ints), 0,
+                    count == len(from->ints) ? from->ints : from->ints[:count]);
+            }
+            this->size += count;
+            return;
+        }
         if (from->constant || len(from->nulls) > 0 || len(this->nulls) > 0) {
             for (int row = 0; row < count; row++) {
                 this->append(from, row);
@@ -138,6 +171,13 @@ final class Column {
         } else if (this->type->isText()) {
             foreach (rows as row) {
                 picked->texts[] = this->texts[row];
+            }
+            if (this->choicesId >= 0) {
+                picked->choices = this->choices;
+                picked->choicesId = this->choicesId;
+                foreach (rows as row) {
+                    picked->codes[] = this->codes[row];
+                }
             }
         } else {
             foreach (rows as row) {

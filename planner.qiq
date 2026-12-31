@@ -10,7 +10,8 @@ import Field from "./reader";
 import Aggregate, Accumulator, Groups from "./groups";
 import Node, SlotNode, ConstantNode, ArithmeticNode, CompareNode, LogicNode, NotNode, IsNullNode, OneOfNode, LikeNode,
     WhenNode, CoalesceNode, CastNode, FunctionNode from "./nodes";
-import Filter from "./filter";
+import Filter, Cutoff from "./filter";
+import TopRows from "./top";
 import Lookup, LookupKind, LookupNode from "./lookup";
 import WindowCall, WindowStage from "./over";
 import basename from "std/file";
@@ -146,6 +147,10 @@ class Plan {
     // For window functions: what's done with the rows after all that. The
     // order, DISTINCT, and the limit are then in here.
     public ?WindowStage windows = null;
+    // For ORDER BY with LIMIT, where the first table's rows can be left out.
+    public ?Cutoff cutoff = null;
+    // For window functions of which only the first rows are wanted.
+    public ?TopRows top = null;
 
     function __construct(public Table first) {}
 
@@ -191,6 +196,8 @@ final class Planner {
     private Expr[] bases = [];
     private Node[] baseNodes = [];
     private Expr[] windowed = [];
+    // The slots that the first table's part of WHERE uses.
+    private int[] filterSlots = [];
 
     function __construct(private Select select, private Source[] sources) {
         this->plan = new Plan(new Table(sources[0]));
@@ -309,8 +316,58 @@ final class Planner {
             stage->offset = plan->offset;
             plan->limit = -1;
             plan->offset = 0;
+            plan->top = this->topRows(items, stage);
         }
+        this->cutOff();
         return plan;
+    }
+
+    // What the outer query's WHERE leaves of the rows, if that can be known
+    // before the window functions are worked out.
+    private function topRows(Item[] items, WindowStage stage): ?TopRows {
+        Plan plan = this->plan;
+        WindowCall call = stage->calls[0];
+        if (plan->grouped || stage->limit >= 0 || stage->offset > 0) {
+            return null;
+        }
+        foreach (stage->calls as other) {
+            // Without the rows after them, the first ones keep these.
+            if (!in_array(["row_number", "rank", "dense_rank"], other->name) || other->partition != call->partition
+                || other->orders != call->orders || other->frame->descending != call->frame->descending
+                || other->frame->nullsFirst != call->frame->nullsFirst) {
+                return null;
+            }
+        }
+        foreach (this->select->atMost as name => most) {
+            int[] named = [];
+            foreach (plan->names as index => heading) {
+                if (strtolower(heading) == name) {
+                    named[] = index;
+                }
+            }
+            if (len(named) != 1 || most < 1 || most > 100000) {
+                continue;
+            }
+            if (items[named[0]]->value instanceof Expr::Window(called, _, _, _, _)
+                && (called == "row_number" || called == "rank")) {
+                return new TopRows(most, called == "rank", call->partition, call->orders, call->frame->descending,
+                    call->frame->nullsFirst);
+            }
+        }
+        return null;
+    }
+
+    private function cutOff(): void {
+        Plan plan = this->plan;
+        if (plan->grouped || plan->limit < 0 || len(plan->orders) == 0) {
+            return;
+        }
+        if (plan->orders[0] instanceof SlotNode by && (by->type == Type::Int || by->type == Type::Double)
+            && array_any(plan->first->fields, fn(Field field) => field->slot == by->index)) {
+            Cutoff cutoff = new Cutoff(by->index, plan->descending[0], plan->nullsFirst[0]);
+            plan->cutoff = cutoff;
+            plan->filter = new Filter(plan->where, this->filterSlots, len(plan->fields), cutoff);
+        }
     }
 
     private function group(Item[] items, ?Expr having, Order[] orders): void {
@@ -678,6 +735,7 @@ final class Planner {
         int[] slots = this->slotsOf(this->conditions, joined);
         plan->where = this->conditionsFor(joined);
         plan->filter = this->filter(plan->where, slots);
+        this->filterSlots = slots;
         while (len(waiting) > 0) {
             int next = ordered ? 0 : this->nextTable(waiting, joined);
             Table table = waiting[next];
@@ -773,7 +831,7 @@ final class Planner {
     }
 
     private function filter(?Node where, int[] slots): ?Filter {
-        return where == null ? null : new Filter(where, slots, len(this->plan->fields));
+        return where == null ? null : new Filter(where, slots, len(this->plan->fields), null);
     }
 
     // The slots of the conditions that are only about some tables.

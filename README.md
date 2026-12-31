@@ -34,7 +34,7 @@ On arm64, such as AWS Graviton or a 64-bit Raspberry Pi, download `peeq-0.5.0-aa
 
 It's a single static executable, so you can also copy it to any other Linux machine of the same architecture.
 
-To build it yourself, with [qiq](https://qiq-lang.com/) 1.2 or later:
+To build it yourself, with [qiq](https://qiq-lang.com/) 1.3 or later:
 
 ```sh
 qiq build main.qiq -o peeq
@@ -151,7 +151,7 @@ where place <= 3
 
 `OVER` can say which rows to use: `sum(x) over (order by day rows between 6 preceding and current row)`. With `RANGE`, the ends can only be `UNBOUNDED` or `CURRENT ROW`. `GROUPS` and `WINDOW` aren't supported.
 
-The rows are kept in memory, and only one process works on them.
+The rows are kept in memory. Processes share the work if there are many rows and more than one partition. If the query around it only wants the first rows of each partition, as with `where r <= 3` on a `ROW_NUMBER()` or `RANK()`, the others are left out as the file is read.
 
 ### Changing files
 
@@ -245,38 +245,40 @@ Against [DuckDB](https://duckdb.org/) 1.4.3, the fastest tool of this kind that 
 
 | Query | peeq | DuckDB |
 | --- | ---: | ---: |
-| Count a small file (20,000 rows, 1 MB) | 0.01 s | 0.04 s |
-| Count the rows of a CSV file | 0.14 s | 0.26 s |
-| Group them into 8 groups | 0.28 s | 0.34 s |
-| Group a JSON Lines file into 8 groups | 0.25 s | 0.20 s |
-| Find one row, with all its columns | 0.61 s | 0.47 s |
-| Group them into 200,000 groups | 1.24 s | 0.42 s |
+| Count a small file (20,000 rows, 1 MB) | 0.01 s | 0.07 s |
+| Count the rows of a CSV file | 0.25 s | 0.44 s |
+| Group them into 8 groups | 0.44 s | 0.56 s |
+| Group a JSON Lines file into 8 groups | 0.44 s | 0.33 s |
+| Find one row, with all its columns | 0.89 s | 0.72 s |
+| Group them into 200,000 groups | 0.60 s | 0.65 s |
+| Count the rows with some text in them (`LIKE`) | 0.56 s | 0.46 s |
+| Join them to 200,000 users, and group by team | 0.58 s | 0.68 s |
+| Count the rows above the average (a query as a value) | 0.66 s | 0.89 s |
+| Count the rows whose user is `IN` another file's | 0.35 s | 0.57 s |
+| Average of each row and the 6 before it | 1.26 s | 0.80 s |
+| The top 3 rows of each of 8 groups | 0.48 s | 1.35 s |
+| `LAG` for each of 200,000 users | 1.42 s | 0.97 s |
 
-The CSV file has 5 million rows (293 MB) and the JSON Lines file 2 million (255 MB). Both are made up, and were already in the disk cache. Each time is the best of five.
+The CSV file has 5 million rows (268 MB) and the JSON Lines file 2 million (207 MB). Both are made up, and were already in the disk cache. Each time is the best of four or five, with the laptop on battery; plugged in, both programs are faster.
 
-DuckDB does far more, and is much quicker when there are many groups. Joining 5 million rows to 200,000 users and their 50 teams took peeq 0.52 s and DuckDB 0.34 s. peeq is 4 MB to its 57 MB, and starts faster.
+DuckDB does far more, and is quicker at most window functions and at reading Parquet. peeq is 4 MB to its 57 MB, and starts faster.
 
-Window functions are where DuckDB is furthest ahead. On another CSV file with 5 million rows (213 MB), with times the best of three:
-
-| Query | peeq | DuckDB |
-| --- | ---: | ---: |
-| Count the rows above the average (a query as a value) | 0.30 s | 0.39 s |
-| Count the rows whose user is `IN` another file's | 0.18 s | 0.24 s |
-| Average of each row and the 6 before it | 1.33 s | 0.41 s |
-| The top 3 rows of each of 8 groups | 2.05 s | 0.72 s |
-
-On a Parquet file with the first CSV file's 5 million rows (51 MB, written by pyarrow with Snappy):
+On a Parquet file with the CSV file's 5 million rows (73 MB):
 
 | Query | peeq | DuckDB |
 | --- | ---: | ---: |
-| Count the rows | 0.004 s | 0.010 s |
-| Group them into 8 groups | 0.10 s | 0.07 s |
-| Find one row, with all its columns | 0.12 s | 0.10 s |
-| Group them into 200,000 groups | 0.71 s | 0.21 s |
+| Count the rows | 0.01 s | 0.02 s |
+| Group them into 8 groups | 0.10 s | 0.05 s |
+| Find one row, with all its columns | 0.03 s | 0.03 s |
+| Group them into 200,000 groups | 0.30 s | 0.20 s |
+| Count the rows with some text in them (`LIKE`) | 0.06 s | 0.03 s |
+| Join them to 200,000 users, and group by team | 0.27 s | 0.20 s |
+| The top 3 rows of each of 8 groups | 0.15 s | 0.85 s |
+| `LAG` for each of 200,000 users | 1.15 s | 0.42 s |
 
 `WHERE` makes Parquet files quicker to read. Groups of rows are skipped if the file's own statistics show that none can match, which works best when the file is sorted by the column. The columns that `WHERE` doesn't use are only read where some row does match.
 
-Converting that CSV file to Parquet took peeq 1.2 s and DuckDB 0.8 s, on a version of it with dates (302 MB). The files were 119 MB and 105 MB.
+Converting a CSV file of 5 million rows to Parquet took peeq 1.2 s and DuckDB 0.8 s (302 MB, with dates). The files were 119 MB and 105 MB.
 
 A large file is shared among processes, except for a gzipped one, or a JSON array that doesn't start each object on a new line.
 

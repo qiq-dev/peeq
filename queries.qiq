@@ -66,7 +66,7 @@ final class Queries {
         try {
             foreach (select->from as from) {
                 if (len(from->array) == 0) {
-                    sources[] = this->source(from, scope);
+                    sources[] = this->source(from, scope, at_most(select, from));
                 }
             }
             this->replaceAll(select, sources, scope);
@@ -77,15 +77,19 @@ final class Queries {
         return sources;
     }
 
-    private function source(From from, ?Scope scope): Source {
+    private function source(From from, ?Scope scope, map[string, int] atMost): Source {
         ?Select inner = from->query;
         if (inner != null) {
+            inner->atMost = atMost;
             Answer rows = this->run(inner, scope);
             return Source::ofRows(from->alias == "" ? "the query in FROM" : from->alias, rows->names, rows->rows);
         }
         ?Scope at = from->quoted ? null : scope;
         while (at != null) {
             if (strtolower(at->query->name) == strtolower(from->path)) {
+                if (at->query->once && len(at->query->columns) == 0) {
+                    at->query->select->atMost = atMost;
+                }
                 Answer rows = at->rows(this);
                 return Source::ofRows(at->query->name, rows->names, rows->rows);
             }
@@ -307,6 +311,34 @@ private function refuse_outer(string[][] names, function(string[]): bool isOuter
                 + " in its WHERE, as something that's = to it; use a JOIN instead");
         }
     }
+}
+
+// The names that WHERE only wants up to some number of, such as r for
+// t.r <= 3, that could be columns of something in FROM.
+private function at_most(Select select, From from): map[string, int] {
+    map[string, int] found = {};
+    string alias = strtolower(from->alias == "" ? from->path : from->alias);
+    ?Expr where = select->where;
+    foreach (where == null ? [] : conditions_of(where) as condition) {
+        if (condition instanceof Expr::Binary(op, left, right)) {
+            if (left instanceof Expr::Literal(_)) {
+                Expr swap = left;
+                left = right;
+                right = swap;
+                op = op == ">=" ? "<=" : op == ">" ? "<" : op == "=" ? "=" : "";
+            }
+            if (!in_array(["<=", "<", "="], op)) {
+                continue;
+            }
+            if (left instanceof Expr::Name(parts) && right instanceof Expr::Literal(value)
+                && value instanceof Value::Int(most)) {
+                if (len(parts) == 1 || (len(parts) == 2 && strtolower(parts[0]) == alias)) {
+                    found[strtolower(parts[len(parts) - 1])] = op == "<" ? most - 1 : most;
+                }
+            }
+        }
+    }
+    return found;
 }
 
 private function conditions_of(Expr value): Expr[] {

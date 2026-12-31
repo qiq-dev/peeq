@@ -5,6 +5,7 @@ import ThriftWriter from "./thrift";
 import Snappy from "./snappy";
 import Layout, Leaf, Shredder, Stored from "./layout";
 import days_of, micros_of from "./dates";
+import bytes_to_ints, ints_to_bytes, doubles_to_bytes from "std/bytes";
 import File from "std/file";
 import min from "std/math";
 
@@ -57,7 +58,6 @@ final class ParquetWriter {
     private int at = 0;
     private Snappy snappy;
     private Shredder shredder;
-    private Doubles doubles;
 
     // `given` is how to lay out the columns, or empty if that's to be found
     // out from each group's values.
@@ -65,7 +65,6 @@ final class ParquetWriter {
         this->shredder = new Shredder();
         this->rows = Batch::empty(types);
         this->snappy = new Snappy();
-        this->doubles = new Doubles();
     }
 
     function add(Batch batch): void {
@@ -161,7 +160,7 @@ final class ParquetWriter {
                     }
                 case Type::Double:
                     chunk->kind = Stored::Double;
-                    numbers = this->doubles->bits(column);
+                    numbers = bytes_to_ints(doubles_to_bytes(column->doubles), 0, column->size);
                 case Type::Bool:
                     chunk->kind = Stored::Bool;
                     numbers = column->ints;
@@ -401,25 +400,12 @@ private function append_bytes(byte[] to, byte[] more): void {
 }
 
 private function little_bytes(int value, int count): byte[] {
-    byte[] bytes = new byte[count];
-    for (int index = 0; index < count; index++) {
-        bytes[index] = to_byte((value >> (8 * index)) & 255);
-    }
-    return bytes;
+    return ints_to_bytes([value])[:count];
 }
 
 private function plain_numbers(int[] numbers, int[] rows, int width): byte[] {
-    byte[] out = new byte[len(rows) * width];
-    int at = 0;
-    foreach (rows as row) {
-        int number = numbers[row];
-        for (int index = 0; index < width; index++) {
-            out[at + index] = to_byte(number & 255);
-            number = number >> 8;
-        }
-        at += width;
-    }
-    return out;
+    int[] chosen = array_map(rows, fn(int row) => numbers[row]);
+    return ints_to_bytes(chosen, width);
 }
 
 private function plain_texts(string[] texts, int[] rows): byte[] {
@@ -529,67 +515,6 @@ private function page_header(int raw, int size, bool isDictionary, int values, b
     header->end();
     header->end();
     return header->data;
-}
-
-// The bits of doubles.
-private final class Doubles {
-    // 2 to the power of -1074 and up.
-    private double[] powers;
-    private int last = 1074;
-
-    function __construct() {
-        this->powers = new double[2098];
-        double power = 1;
-        for (int step = 0; step < 1074; step++) {
-            power = power / 2.0;
-        }
-        for (int step = 0; step < 2098; step++) {
-            this->powers[step] = power;
-            power = power * 2.0;
-        }
-    }
-
-    function bits(Column column): int[] {
-        int[] numbers = new int[column->size];
-        foreach (column->doubles as row => value) {
-            if (len(column->nulls) == 0 || !column->nulls[row]) {
-                numbers[row] = this->bitsOf(value);
-            }
-        }
-        return numbers;
-    }
-
-    private function bitsOf(double value): int {
-        int sign = value < 0.0 || (value == 0.0 && 1.0 / value < 0.0) ? 1 << 63 : 0;
-        double size = value < 0.0 ? -value : value;
-        if (size == 0.0) {
-            return sign;
-        }
-        double[] powers = this->powers;
-        // The highest power that isn't more than it, which is often the same
-        // as the last value's.
-        int power = this->last;
-        if (size < powers[power] || (power < 2097 && size >= powers[power + 1])) {
-            int low = 0;
-            int high = 2097;
-            while (low < high) {
-                int middle = (low + high + 1) / 2;
-                if (powers[middle] <= size) {
-                    low = middle;
-                } else {
-                    high = middle - 1;
-                }
-            }
-            power = low;
-            this->last = low;
-        }
-        // Multiplying by a power of two is exact, but one that's too large
-        // for a double takes two steps. powers[1074] is 1.
-        int exponent = power >= 52 ? power - 51 : 0;
-        int up = exponent == 0 ? 1074 : 1075 - exponent;
-        double digits = up > 1000 ? size * powers[2074] * powers[up + 74] : size * powers[up + 1074];
-        return sign | (exponent << 52) | (to_int(digits) & 4503599627370495);
-    }
 }
 
 // How each column is laid out, going by all the groups, or null if some of

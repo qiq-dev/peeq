@@ -186,6 +186,19 @@ private final class Parser {
         return select;
     }
 
+    // How often a name is where a table's could be, at the most.
+    private function timesNamed(string name): int {
+        int times = 0;
+        for (int at = 1; at < len(this->tokens); at++) {
+            Token before = this->tokens[at - 1];
+            if (strtolower(this->tokens[at]->text) == strtolower(name)
+                && (before->isWord("from") || before->isWord("join") || before->isSymbol(","))) {
+                times++;
+            }
+        }
+        return times;
+    }
+
     // The queries that WITH names.
     private function common(): Common[] {
         Common[] queries = [];
@@ -206,7 +219,9 @@ private final class Parser {
             }
             this->expectWord("as");
             this->expectSymbol("(");
-            queries[] = new Common(name, columns, this->query());
+            Common common = new Common(name, columns, this->query());
+            common->once = this->timesNamed(name) == 1;
+            queries[] = common;
             this->expectSymbol(")");
             if (!this->takeSymbol(",")) {
                 return queries;

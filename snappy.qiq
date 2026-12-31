@@ -1,6 +1,8 @@
 // Compresses with Snappy, which Parquet files usually use: each part of the
 // data that was seen shortly before is written as where to copy it from.
 
+import copy_bytes from "std/bytes";
+
 // Compresses one thing after another, using the same memory.
 final class Snappy {
     // Matches are looked for within a block, so that distances take 16 bits.
@@ -90,11 +92,7 @@ final class Snappy {
             this->put((length - 1) & 255);
             this->put((length - 1) >> 8);
         }
-        byte[] out = this->out;
-        int at = this->written;
-        for (int index = 0; index < length; index++) {
-            out[at + index] = data[from + index];
-        }
+        copy_bytes(data, from, this->out, this->written, length);
         this->written += length;
     }
 

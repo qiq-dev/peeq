@@ -43,7 +43,7 @@ abstract class Node {
 }
 
 final class SlotNode extends Node {
-    function __construct(Type type, private int index) {
+    function __construct(Type type, public int index) {
         parent::__construct(type);
     }
 
@@ -381,9 +381,16 @@ final class OneOfNode extends Node {
 }
 
 final class LikeNode extends Node {
-    // The last pattern used, as a regular expression.
+    // The last pattern used, and what it comes to: "=", "starts", "ends", or
+    // "has" for some text, or else a regular expression.
     private string pattern = "";
+    private string how = "";
+    private string part = "";
     private string regex = "";
+    // Which of the values that a file has numbered match.
+    private int choicesId = -1;
+    private string choicesPattern = "";
+    private int[] choices = [];
 
     function __construct(private Node text, private Node like, private bool ignoreCase) {
         parent::__construct(Type::Bool);
@@ -393,6 +400,21 @@ final class LikeNode extends Node {
         Column a = this->text->eval(batch);
         Column b = this->like->eval(batch);
         Column result = result_for(Type::Bool, [a, b], batch->size);
+        if (a->choicesId >= 0 && b->constant && !b->isNull(0)) {
+            string pattern = b->texts[0];
+            if (this->choicesId != a->choicesId || this->choicesPattern != pattern) {
+                this->choices = array_map(a->choices, fn(string text) => this->matches(text, pattern) ? 1 : 0);
+                this->choicesId = a->choicesId;
+                this->choicesPattern = pattern;
+            }
+            int[] choices = this->choices;
+            int[] codes = a->codes;
+            int[] matching = result->ints;
+            for (int row = 0; row < result->size; row++) {
+                matching[row] = choices[codes[row]];
+            }
+            return result;
+        }
         for (int row = 0; row < result->size; row++) {
             if (!result->isNull(row)) {
                 result->ints[row] = this->matches(a->texts[a->constant ? 0 : row],
@@ -403,31 +425,50 @@ final class LikeNode extends Node {
     }
 
     private function matches(string text, string pattern): bool {
-        if (this->regex == "" || pattern != this->pattern) {
+        if (this->how == "" || pattern != this->pattern) {
             this->pattern = pattern;
-            string[] parts = [];
-            foreach (str_split(pattern) as character) {
-                parts[] = character == "%" ? ".*" : character == "_" ? "." : preg_quote(character, "/");
-            }
-            this->regex = "/^" + implode(parts, "") + "\\z/s" + (this->ignoreCase ? "i" : "");
+            this->prepare(pattern);
         }
+        switch (this->how) {
+            case "=":
+                return text == pattern;
+            case "starts":
+                return str_starts_with(text, this->part);
+            case "ends":
+                return str_ends_with(text, this->part);
+            case "has":
+                return str_contains(text, this->part);
+            default:
+                return preg_test(text, this->regex);
+        }
+    }
+
+    private function prepare(string pattern): void {
+        this->how = "regex";
+        string[] parts = [];
+        foreach (str_split(pattern) as character) {
+            parts[] = character == "%" ? ".*" : character == "_" ? "." : preg_quote(character, "/");
+        }
+        this->regex = "/^" + implode(parts, "") + "\\z/s" + (this->ignoreCase ? "i" : "");
         // The common patterns are quicker without a regular expression.
         if (!this->ignoreCase && !str_contains(pattern, "_")) {
             int percents = len(pattern) - len(str_replace(pattern, "%", ""));
             if (percents == 0) {
-                return text == pattern;
+                this->how = "=";
             }
             if (percents == 1 && str_ends_with(pattern, "%")) {
-                return str_starts_with(text, pattern[:-1]);
+                this->how = "starts";
+                this->part = pattern[:-1];
             }
-            if (percents == 1 && str_starts_with(pattern, "%")) {
-                return str_ends_with(text, pattern[1:]);
+            if (percents == 1 && len(pattern) > 1 && str_starts_with(pattern, "%")) {
+                this->how = "ends";
+                this->part = pattern[1:];
             }
             if (percents == 2 && len(pattern) > 2 && str_starts_with(pattern, "%") && str_ends_with(pattern, "%")) {
-                return str_contains(text, pattern[1:-1]);
+                this->how = "has";
+                this->part = pattern[1:-1];
             }
         }
-        return preg_test(text, this->regex);
     }
 
     // For a pattern such as 'abc%', the text has to start with abc.

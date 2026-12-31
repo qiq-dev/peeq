@@ -1,0 +1,198 @@
+// Numbers different ints, from 0, in the order they're first seen.
+import max from "std/math";
+
+final class IntTable {
+    // Keys that are within this many of each other can have a place each.
+    const int SPREAD = 2097152;
+
+    // How many numbers have been given.
+    public int size = 0;
+    // With `direct`, the place of a key is how much more it is than `low`.
+    // Otherwise it's found by its hash, or is the next one that's free.
+    private bool direct = true;
+    private int low = 0;
+    private int[] keys = [];
+    // Each place's number, plus 1, or 0 if it's free.
+    private int[] places = [];
+    private int used = 0;
+    private int shift = 0;
+    private int seen = 0;
+
+    // The number of each key. Rows with nulls are left as they are.
+    function number(int[] keys, int count, bool[] nulls, int[] numbers): void {
+        if (this->direct) {
+            this->fit(keys, count, nulls);
+        }
+        bool anyNull = len(nulls) > 0;
+        int[] places = this->places;
+        if (this->direct) {
+            int low = this->low;
+            int size = this->size;
+            for (int row = 0; row < count; row++) {
+                if (anyNull && nulls[row]) {
+                    continue;
+                }
+                int number = places[keys[row] - low];
+                if (number == 0) {
+                    size++;
+                    number = size;
+                    places[keys[row] - low] = number;
+                }
+                numbers[row] = number - 1;
+            }
+            this->size = size;
+            return;
+        }
+        // Room for all of them, at half full.
+        this->grow(this->used + count);
+        places = this->places;
+        int[] known = this->keys;
+        int mask = len(places) - 1;
+        int shift = this->shift;
+        for (int row = 0; row < count; row++) {
+            if (anyNull && nulls[row]) {
+                continue;
+            }
+            int key = keys[row];
+            int at = ((key * -7046029254386353131) >> shift) & mask;
+            while (places[at] != 0 && known[at] != key) {
+                at = (at + 1) & mask;
+            }
+            if (places[at] == 0) {
+                this->size++;
+                this->used++;
+                places[at] = this->size;
+                known[at] = key;
+            }
+            numbers[row] = places[at] - 1;
+        }
+    }
+
+    // As number, but -1 for keys that haven't been seen, and for nulls.
+    function find(int[] keys, int count, bool[] nulls, int[] numbers): void {
+        bool anyNull = len(nulls) > 0;
+        int[] places = this->places;
+        int size = len(places);
+        int[] known = this->keys;
+        int mask = size - 1;
+        for (int row = 0; row < count; row++) {
+            int number = 0;
+            if (size > 0 && !(anyNull && nulls[row])) {
+                int key = keys[row];
+                if (this->direct) {
+                    // A difference that's too large for an int is below 0,
+                    // or `low` is above the key.
+                    int at = key - this->low;
+                    number = key >= this->low && at >= 0 && at < size ? places[at] : 0;
+                } else {
+                    int at = ((key * -7046029254386353131) >> this->shift) & mask;
+                    while (places[at] != 0 && known[at] != key) {
+                        at = (at + 1) & mask;
+                    }
+                    number = places[at];
+                }
+            }
+            numbers[row] = number - 1;
+        }
+    }
+
+    // Makes places for all of the keys, or goes on by hash if they're too
+    // far apart.
+    private function fit(int[] keys, int count, bool[] nulls): void {
+        bool anyNull = len(nulls) > 0;
+        bool any = false;
+        int least = 0;
+        int most = 0;
+        for (int row = 0; row < count; row++) {
+            if (anyNull && nulls[row]) {
+                continue;
+            }
+            int key = keys[row];
+            if (!any) {
+                least = key;
+                most = key;
+                any = true;
+            } else if (key < least) {
+                least = key;
+            } else if (key > most) {
+                most = key;
+            }
+        }
+        if (!any) {
+            return;
+        }
+        this->seen += count;
+        int size = len(this->places);
+        if (size > 0) {
+            if (least >= this->low && most - this->low >= 0 && most - this->low < size) {
+                return;
+            }
+            least = this->low < least ? this->low : least;
+            int end = this->low + size - 1;
+            most = end > most ? end : most;
+        }
+        int spread = most - least + 1;
+        if (spread <= 0 || spread > max(IntTable::SPREAD, this->seen * 2) || spread > this->seen * 32 + 65536) {
+            this->leave();
+            return;
+        }
+        // Some room for more on both sides, if there's any there.
+        int room = size == 0 ? 0 : spread / 2;
+        int low = least < this->low && size > 0 && least > -4611686018427387904 ? least - room : least;
+        int[] places = new int[spread + room * 2];
+        for (int at = 0; at < size; at++) {
+            places[this->low - low + at] = this->places[at];
+        }
+        this->places = places;
+        this->low = low;
+    }
+
+    private function leave(): void {
+        int[] places = this->places;
+        int low = this->low;
+        this->direct = false;
+        this->places = [];
+        this->keys = [];
+        this->grow(max(this->size, 1024));
+        for (int at = 0; at < len(places); at++) {
+            if (places[at] != 0) {
+                this->put(low + at, places[at]);
+                this->used++;
+            }
+        }
+    }
+
+    private function grow(int wanted): void {
+        int size = len(this->places);
+        if (size >= wanted * 2) {
+            return;
+        }
+        int[] places = this->places;
+        int[] keys = this->keys;
+        size = max(size, 1024);
+        while (size < wanted * 2) {
+            size *= 2;
+        }
+        this->places = new int[size];
+        this->keys = new int[size];
+        this->shift = 64;
+        while (1 << (64 - this->shift) < size) {
+            this->shift--;
+        }
+        for (int at = 0; at < len(places); at++) {
+            if (places[at] != 0) {
+                this->put(keys[at], places[at]);
+            }
+        }
+    }
+
+    private function put(int key, int number): void {
+        int mask = len(this->places) - 1;
+        int at = ((key * -7046029254386353131) >> this->shift) & mask;
+        while (this->places[at] != 0) {
+            at = (at + 1) & mask;
+        }
+        this->places[at] = number;
+        this->keys[at] = key;
+    }
+}

@@ -6,7 +6,7 @@ import ParquetFile, Node, Chunk, RowGroup, Kind, read_all from "./schema";
 import Thrift from "./thrift";
 import Values from "./values";
 import hybrid, is_run, little_endian from "./encodings";
-import decompress from "./compression";
+import decompress_part from "./compression";
 import File from "std/file";
 import min, max from "std/math";
 import Filter from "./filter";
@@ -53,7 +53,7 @@ final class ParquetReader extends BatchReader {
                 continue;
             }
             int size = min(Reader::ROWS, end - this->at);
-            if (filter == null) {
+            if (filter == null || !filter->active()) {
                 Batch batch = new Batch(this->read(size, [], fn(Field field) => true), size);
                 this->at += size;
                 return batch;
@@ -250,7 +250,15 @@ private final class Source {
         while (size < rows) {
             // The rest is in the next page.
             int more = min(rows - size, leaf->available());
-            column->appendAll(fit(leaf->read(more), field), more);
+            Column rest = fit(leaf->read(more), field);
+            column->appendAll(rest, more);
+            if (column->choicesId >= 0 && column->choicesId == rest->choicesId) {
+                foreach (rest->codes as code) {
+                    column->codes[] = code;
+                }
+            } else {
+                column->choicesId = -1;
+            }
             size += more;
         }
         return column;
@@ -360,6 +368,8 @@ private final class LeafReader {
     private int at = 0;
     private int left = 0;
     private ?Column dictionary = null;
+    // Where the dictionary is in the file, which no other shares.
+    private int dictionaryId = -1;
     // The page: how many values it has, and which is next. The levels are
     // empty if every value is there, or none repeats.
     private int size = 0;
@@ -405,6 +415,11 @@ private final class LeafReader {
             column->doubles = this->values->doubles[from:to];
         } else if (column->type->isText()) {
             column->texts = this->values->texts[from:to];
+            if (this->values->choicesId >= 0) {
+                column->codes = this->values->codes[from:to];
+                column->choices = this->values->choices;
+                column->choicesId = this->values->choicesId;
+            }
         } else {
             column->ints = this->values->ints[from:to];
         }
@@ -515,7 +530,7 @@ private final class LeafReader {
                     this->next = 0;
                     this->value = 0;
                     if (header->int(1, 0) == 0) {
-                        this->older(about, this->bytes(body, packed), unpacked);
+                        this->older(about, body - this->base, body - this->base + packed, unpacked);
                     } else {
                         this->newer(about, this->bytes(body, packed), unpacked);
                     }
@@ -527,7 +542,9 @@ private final class LeafReader {
                         throw new QueryException("a page is damaged");
                     }
                     this->load(body, packed);
-                    byte[] data = decompress(this->bytes(body, packed), this->chunk->codec, unpacked);
+                    byte[] data = decompress_part(this->data, body - this->base,
+                        body - this->base + packed, this->chunk->codec, unpacked);
+                    this->dictionaryId = body;
                     this->dictionary = this->decoder->decode(this->node, data, 0, count, 0);
                 default:
                     // An index, which isn't needed.
@@ -572,8 +589,8 @@ private final class LeafReader {
     }
 
     // A page of the first version of the format.
-    private function older(Thrift about, byte[] packed, int size): void {
-        byte[] data = decompress(packed, this->chunk->codec, size);
+    private function older(Thrift about, int from, int to, int size): void {
+        byte[] data = decompress_part(this->data, from, to, this->chunk->codec, size);
         int at = 0;
         this->repeating = [];
         this->defines = [];
@@ -617,7 +634,7 @@ private final class LeafReader {
         byte[] data = packed[at:];
         // A page of nulls has nothing to decompress.
         if (about->int(7, 1) == 1 && len(data) > 0) {
-            data = decompress(data, this->chunk->codec, size - at);
+            data = decompress_part(data, 0, len(data), this->chunk->codec, size - at);
         }
         this->fill(data, 0, about->int(4, -1));
     }
@@ -645,7 +662,13 @@ private final class LeafReader {
             if (dictionary == null) {
                 throw new QueryException("a page is damaged");
             }
-            this->values = look_up(dictionary, hybrid(data, at + 1, len(data), to_int(data[at]), there));
+            int[] codes = hybrid(data, at + 1, len(data), to_int(data[at]), there);
+            this->values = look_up(dictionary, codes);
+            if (dictionary->type->isText()) {
+                this->values->codes = codes;
+                this->values->choices = dictionary->texts;
+                this->values->choicesId = this->dictionaryId;
+            }
         } else {
             this->values = this->decoder->decode(this->node, data, at, there, encoding);
         }
@@ -659,6 +682,11 @@ private final class LeafReader {
         Column from = this->values;
         Column to = Column::sized(from->type, this->size);
         to->nulls = new bool[this->size];
+        if (from->choicesId >= 0) {
+            to->choices = from->choices;
+            to->choicesId = from->choicesId;
+            to->codes = new int[this->size];
+        }
         int all = this->node->defined;
         int value = 0;
         foreach (this->defines as row => level) {
@@ -670,6 +698,9 @@ private final class LeafReader {
                 to->doubles[row] = from->doubles[value];
             } else if (from->type->isText()) {
                 to->texts[row] = from->texts[value];
+                if (to->choicesId >= 0) {
+                    to->codes[row] = from->codes[value];
+                }
             } else {
                 to->ints[row] = from->ints[value];
             }

@@ -24,10 +24,40 @@ final class Sorter {
 
     // The rows in order. Ones that are equal stay in the order they were in.
     function sort(int[] rows): int[] {
+        if (this->isSorted(rows)) {
+            return rows;
+        }
         if (len(rows) < 256) {
             return this->byComparing(rows, 0);
         }
         return new RadixSort(this, this->by, this->descending, this->nullsFirst, rows)->sort();
+    }
+
+    // Whether the rows are in order already, as they often are in a file.
+    private function isSorted(int[] rows): bool {
+        if (len(this->by) == 0) {
+            return true;
+        }
+        Column column = this->by[0];
+        int size = len(rows);
+        if (!this->descending[0] && len(column->nulls) == 0 && !column->constant
+            && (column->type == Type::Int || column->type == Type::Bool)) {
+            int[] values = column->ints;
+            for (int at = 1; at < size; at++) {
+                int before = values[rows[at - 1]];
+                int value = values[rows[at]];
+                if (before > value || (before == value && this->compareFrom(1, rows[at - 1], rows[at]) > 0)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        for (int at = 1; at < size; at++) {
+            if (this->compareFrom(0, rows[at - 1], rows[at]) > 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // Sorts a few rows that are equal in the columns before `column`.

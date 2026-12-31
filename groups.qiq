@@ -1,6 +1,7 @@
 // GROUP BY, and the functions that make one value of a group's rows.
 import QueryException from "./errors";
 import Column, Type, Batch from "./column";
+import IntTable from "./table";
 
 enum Aggregate {
     // count(*)
@@ -22,12 +23,12 @@ final class Grouper {
     private Dictionary[] dictionaries;
     // For more than one column: the number of each pair of the combination of
     // the columns before one, and that one's value.
-    private map[int, int][] pairs;
+    private IntTable[] pairs;
 
     function __construct(Type[] types) {
         this->keys = array_map(types, fn(Type type) => new Column(type));
         this->dictionaries = array_map(types, fn(Type type) => new Dictionary());
-        this->pairs = array_map(types, function(Type type): map[int, int] { return {}; });
+        this->pairs = array_map(types, fn(Type type) => new IntTable());
     }
 
     // The numbers of combinations that have been seen: -1 for others, and
@@ -39,10 +40,12 @@ final class Grouper {
         int[] numbers = this->dictionaries[0]->lookup(columns[0], count);
         for (int index = 1; index < len(columns); index++) {
             int[] next = this->dictionaries[index]->lookup(columns[index], count);
-            map[int, int] pairs = this->pairs[index];
+            bool[] missing = new bool[count];
             for (int row = 0; row < count; row++) {
-                numbers[row] = numbers[row] < 0 || next[row] < 0 ? -1 : pairs[(numbers[row] << 32) | next[row]] ?? -1;
+                missing[row] = numbers[row] < 0 || next[row] < 0;
+                numbers[row] = (numbers[row] << 32) | next[row];
             }
+            this->pairs[index]->find(numbers, count, missing, numbers);
         }
         return numbers;
     }
@@ -56,34 +59,57 @@ final class Grouper {
         int[] numbers = this->dictionaries[0]->numbers(columns[0], count);
         for (int index = 1; index < len(columns); index++) {
             int[] next = this->dictionaries[index]->numbers(columns[index], count);
-            map[int, int] pairs = this->pairs[index];
             for (int row = 0; row < count; row++) {
-                int pair = (numbers[row] << 32) | next[row];
-                int number = pairs[pair] ?? -1;
-                if (number < 0) {
-                    number = len(pairs);
-                    pairs[pair] = number;
-                }
-                numbers[row] = number;
+                numbers[row] = (numbers[row] << 32) | next[row];
+            }
+            this->pairs[index]->number(numbers, count, [], numbers);
+        }
+        int last = len(columns) - 1;
+        int total = last == 0 ? this->dictionaries[0]->size() : this->pairs[last]->size;
+        if (total == this->size) {
+            return numbers;
+        }
+        // The first row that has each of the new ones.
+        int[] firsts = array_repeat(-1, total - this->size);
+        for (int row = count - 1; row >= 0; row--) {
+            if (numbers[row] >= this->size) {
+                firsts[numbers[row] - this->size] = row;
             }
         }
-        for (int row = 0; row < count; row++) {
-            if (numbers[row] == this->size) {
-                foreach (this->keys as index => key) {
-                    key->append(columns[index], row);
-                }
-                this->size++;
+        foreach (this->keys as index => key) {
+            Column column = columns[index];
+            foreach (firsts as row) {
+                key->append(column, row);
             }
         }
+        this->size = total;
         return numbers;
     }
 }
 
 // Numbers a column's different values, from 0.
 private final class Dictionary {
+    private map[string, int] texts = {};
+    private map[double, int] doubles = {};
+    // Ints are numbered by this, which also counts the others.
+    private IntTable table;
+    private int null = -1;
+    // For text that a file has numbered already: the number here of each of
+    // its numbers, or -1 if it's not been met.
+    private int choicesId = -1;
+    private int[] fromCodes = [];
+
+    function __construct() {
+        this->table = new IntTable();
+    }
+
     // The numbers of values that have been seen: -1 for others, and nulls.
     function lookup(Column column, int count): int[] {
         int[] numbers = new int[count];
+        if (!column->constant && !column->type->isText() && column->type != Type::Double) {
+            this->table->find(column->ints, count, column->nulls, numbers);
+            return numbers;
+        }
         int step = column->constant ? 0 : 1;
         bool nulls = len(column->nulls) > 0;
         for (int row = 0; row < count; row++) {
@@ -95,51 +121,104 @@ private final class Dictionary {
             } else if (column->type == Type::Double) {
                 numbers[row] = this->doubles[column->doubles[at]] ?? -1;
             } else {
-                numbers[row] = this->ints[column->ints[at]] ?? -1;
+                int[] one = [0];
+                this->table->find([column->ints[at]], 1, [], one);
+                numbers[row] = one[0];
             }
         }
         return numbers;
     }
 
-    private map[string, int] texts = {};
-    private map[int, int] ints = {};
-    private map[double, int] doubles = {};
-    private int null = -1;
-    private int size = 0;
+    // How many different values there are.
+    function size(): int {
+        return this->table->size;
+    }
+
+    private function next(): int {
+        this->table->size++;
+        return this->table->size - 1;
+    }
+
+    private function ofText(string text): int {
+        int number = this->texts[text] ?? -1;
+        if (number < 0) {
+            number = this->next();
+            this->texts[text] = number;
+        }
+        return number;
+    }
 
     function numbers(Column column, int count): int[] {
         int[] numbers = new int[count];
-        int step = column->constant ? 0 : 1;
+        if (column->constant) {
+            if (count > 0) {
+                // One value stands for all.
+                Column one = new Column(column->type);
+                one->append(column, 0);
+                return array_repeat(this->numbers(one, 1)[0], count);
+            }
+            return numbers;
+        }
         bool nulls = len(column->nulls) > 0;
-        for (int row = 0; row < count; row++) {
-            int at = row * step;
-            int number = -1;
-            if (nulls && column->nulls[at]) {
-                number = this->null;
-                if (number < 0) {
-                    this->null = this->size;
+        bool[] isNull = column->nulls;
+        if (nulls && this->null < 0) {
+            // The first null gets its number when its turn comes.
+            int first = 0;
+            while (first < count && !isNull[first]) {
+                first++;
+            }
+            if (first < count) {
+                this->numbers(column, first);
+                this->null = this->next();
+            }
+        }
+        if (column->type == Type::Double) {
+            for (int row = 0; row < count; row++) {
+                if (nulls && isNull[row]) {
+                    continue;
                 }
-            } else if (column->type->isText()) {
-                number = this->texts[column->texts[at]] ?? -1;
+                int number = this->doubles[column->doubles[row]] ?? -1;
                 if (number < 0) {
-                    this->texts[column->texts[at]] = this->size;
+                    number = this->next();
+                    this->doubles[column->doubles[row]] = number;
                 }
-            } else if (column->type == Type::Double) {
-                number = this->doubles[column->doubles[at]] ?? -1;
-                if (number < 0) {
-                    this->doubles[column->doubles[at]] = this->size;
+                numbers[row] = number;
+            }
+        } else if (column->type->isText()) {
+            if (column->choicesId >= 0) {
+                if (this->choicesId != column->choicesId) {
+                    this->choicesId = column->choicesId;
+                    this->fromCodes = array_repeat(-1, len(column->choices));
+                }
+                int[] codes = column->codes;
+                int[] known = this->fromCodes;
+                for (int row = 0; row < count; row++) {
+                    if (nulls && isNull[row]) {
+                        continue;
+                    }
+                    int number = known[codes[row]];
+                    if (number < 0) {
+                        number = this->ofText(column->texts[row]);
+                        known[codes[row]] = number;
+                    }
+                    numbers[row] = number;
                 }
             } else {
-                number = this->ints[column->ints[at]] ?? -1;
-                if (number < 0) {
-                    this->ints[column->ints[at]] = this->size;
+                for (int row = 0; row < count; row++) {
+                    if (!nulls || !isNull[row]) {
+                        numbers[row] = this->ofText(column->texts[row]);
+                    }
                 }
             }
-            if (number < 0) {
-                number = this->size;
-                this->size++;
+        } else {
+            this->table->number(column->ints, count, column->nulls, numbers);
+        }
+        if (nulls) {
+            for (int row = 0; row < count; row++) {
+                if (isNull[row]) {
+                    numbers[row] = this->null;
+                }
             }
-            numbers[row] = number;
         }
         return numbers;
     }
@@ -226,6 +305,9 @@ final class Accumulator {
             }
             return;
         }
+        if (!nulls && step == 1 && this->addNumbers(groups, values)) {
+            return;
+        }
         foreach (groups as row => group) {
             int at = row * step;
             if (nulls && values->nulls[at]) {
@@ -234,6 +316,50 @@ final class Accumulator {
             this->take(group, values->ints, values->doubles, values->texts, at);
             counts[group]++;
         }
+    }
+
+    // The quick way to add numbers that aren't null. False if they aren't
+    // numbers.
+    private function addNumbers(int[] groups, Column values): bool {
+        int[] counts = this->counts;
+        bool min = this->kind == Aggregate::Min;
+        if (this->type == Type::Double) {
+            double[] best = this->doubles;
+            double[] all = values->doubles;
+            foreach (groups as row => group) {
+                double value = all[row];
+                if (counts[group] == 0 || (min ? value < best[group] : value > best[group])) {
+                    best[group] = value;
+                }
+                counts[group]++;
+            }
+            return true;
+        }
+        if (this->type->isText()) {
+            return false;
+        }
+        int[] best = this->ints;
+        int[] all = values->ints;
+        if (this->kind == Aggregate::Sum || this->kind == Aggregate::Average) {
+            foreach (groups as row => group) {
+                int value = all[row];
+                int sum = best[group] + value;
+                if ((value > 0 && sum < best[group]) || (value < 0 && sum > best[group])) {
+                    throw new QueryException("a sum is too large for an int; use SUM(CAST(... AS double))");
+                }
+                best[group] = sum;
+                counts[group]++;
+            }
+            return true;
+        }
+        foreach (groups as row => group) {
+            int value = all[row];
+            if (counts[group] == 0 || (min ? value < best[group] : value > best[group])) {
+                best[group] = value;
+            }
+            counts[group]++;
+        }
+        return true;
     }
 
     private function addDistinct(Grouper distinct, int[] groups, Column values): void {

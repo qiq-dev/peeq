@@ -7,6 +7,7 @@ import Reader, BatchReader, Piece, MisfitException, NewKeyException from "./read
 import Plan, AggregateCall, make_plan, UnknownColumnException from "./planner";
 import Groups from "./groups";
 import Node, ConstantNode from "./nodes";
+import TopFilter, TopRows from "./top";
 import Sorter, all_rows from "./sort";
 import WindowStage from "./over";
 import Joined from "./join";
@@ -401,6 +402,10 @@ private function read_parts(Plan plan, Source[] sources, int jobs, ?Writer write
     Joined[] joined = others;
     Source source = sources[plan->first->source];
     Piece[] pieces = source->pieces(jobs, plan->first->fields, plan->filter);
+    ?WindowStage windows = plan->windows;
+    if (windows != null) {
+        windows->jobs = jobs;
+    }
     Task<Part>[] tasks = [];
     if (len(pieces) > 1) {
         foreach (pieces as piece) {
@@ -502,10 +507,16 @@ private final class Pipeline {
     public bool done = false;
     private int enough;
     private ?ParquetWriter parquet = null;
+    // Whether the part starts with as many rows as are wanted, in order.
+    private bool cut = false;
+    private ?TopFilter top = null;
 
     function __construct(private Plan plan, private Joined[] joined, private Part part, private ?Writer writer,
         private ?File file) {
         this->enough = enough(plan);
+        plan->cutoff?->reset();
+        ?TopRows top = plan->top;
+        this->top = top == null ? null : new TopFilter(top, plan->resultTypes());
         // WHERE false finds nothing.
         ?Node where = plan->where;
         this->done = this->enough == 0;
@@ -522,6 +533,10 @@ private final class Pipeline {
 
     // Writes what's still waiting to be.
     function finish(): void {
+        ?TopFilter top = this->top;
+        if (top != null) {
+            this->part->rows = top->prune(this->part->rows);
+        }
         ?ParquetWriter parquet = this->parquet;
         if (parquet != null) {
             parquet->flush();
@@ -545,6 +560,40 @@ private final class Pipeline {
             return;
         }
         this->joined[step]->join(rows, fn(Batch joined) => this->next(joined, step + 1));
+    }
+
+    // Leaves out rows that come after all those wanted that are known, going
+    // by the first thing they're ordered by.
+    private function withoutWorse(Batch results): Batch {
+        int first = len(this->plan->outputs);
+        Column column = results->columns[first];
+        Column known = this->part->rows->columns[first];
+        int last = this->enough - 1;
+        if (column->constant || column->type->isText() || known->isNull(last) || len(column->nulls) > 0) {
+            return results;
+        }
+        bool descending = this->plan->descending[0];
+        int[] kept = [];
+        if (column->type == Type::Double) {
+            double limit = known->doubles[last];
+            foreach (column->doubles as row => value) {
+                if (descending ? value >= limit : value <= limit) {
+                    kept[] = row;
+                }
+            }
+        } else {
+            int limit = known->ints[last];
+            foreach (column->ints as row => value) {
+                if (descending ? value >= limit : value <= limit) {
+                    kept[] = row;
+                }
+            }
+        }
+        // There may be more values than there are rows.
+        while (len(kept) > 0 && kept[len(kept) - 1] >= results->size) {
+            array_pop(kept);
+        }
+        return results->pick(kept);
     }
 
     private function collect(Batch rows): void {
@@ -572,13 +621,23 @@ private final class Pipeline {
             part->written += results->size;
             return;
         }
+        ?TopFilter top = this->top;
+        if (top != null) {
+            part->rows = top->add(part->rows, results);
+            return;
+        }
+        if (this->cut) {
+            results = this->withoutWorse(results);
+        }
         part->rows->append(results);
         if (this->enough > 0) {
             if (len(plan->orders) == 0) {
                 this->done = part->rows->size >= this->enough;
-            } else if (part->rows->size > 8192 && part->rows->size / 4 > this->enough) {
+            } else if (part->rows->size / 2 > this->enough + (this->cut ? 128 : 1024)) {
                 // Only the first rows matter.
                 part->rows = part->rows->pick(sorted(plan, part->rows)[:this->enough]);
+                this->cut = true;
+                plan->cutoff?->set(part->rows->columns[len(plan->outputs)], this->enough - 1);
             }
         }
     }

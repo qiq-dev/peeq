@@ -4,10 +4,10 @@ import Column, Type from "./column";
 import Node, Kind from "./schema";
 import Spans, Deltas, hybrid, little_endian, unpack, unsplit from "./encodings";
 import text_of from "./reader";
+import bytes_to_ints, bytes_to_doubles from "std/bytes";
+import is_finite from "std/math";
 
 final class Values {
-    // 2 to the power of each exponent that a double can have.
-    private double[] powers;
     // "00" to "99".
     private string[] pairs = [];
     // The last day that was written out, as many values in a row tend to
@@ -16,16 +16,6 @@ final class Values {
     private string date = "";
 
     function __construct() {
-        this->powers = new double[2047];
-        double power = 1;
-        for (int step = 0; step < 1074; step++) {
-            power = power / 2.0;
-        }
-        this->powers[0] = power;
-        for (int exponent = 1; exponent < 2047; exponent++) {
-            this->powers[exponent] = power;
-            power = power * 2.0;
-        }
         for (int number = 0; number < 100; number++) {
             this->pairs[] = to_string(number / 10) + to_string(number % 10);
         }
@@ -66,7 +56,7 @@ final class Values {
                         }
                     }
                 } else if (encoding == 0) {
-                    numbers = node->storage == 1 ? plain_32(data, at, count) : plain_64(data, at, count);
+                    numbers = plain_ints(data, at, count, node->storage == 1 ? 4 : 8);
                 } else {
                     unknown(encoding);
                 }
@@ -75,7 +65,7 @@ final class Values {
                 if (encoding != 0) {
                     unknown(encoding);
                 }
-                return node->storage == 4 ? this->floats(data, at, count) : this->doubles(data, at, count);
+                return this->doubles(data, at, count, node->storage == 4 ? 4 : 8);
             default:
                 return this->fromSpans(node, spans(node, data, at, count, encoding));
         }
@@ -202,7 +192,7 @@ final class Values {
                         column->setNull(index);
                     } else {
                         double size = to_double(exponent == 0 ? bits & 1023 : (bits & 1023) | 1024)
-                            * this->powers[(exponent == 0 ? 1 : exponent) + 1050];
+                            * to_double(1 << (exponent == 0 ? 1 : exponent)) / 33554432.0;
                         column->doubles[index] = bits >= 32768 ? -size : size;
                     }
                 case Kind::Timestamp:
@@ -230,45 +220,18 @@ final class Values {
         return column;
     }
 
-    private function doubles(byte[] data, int at, int count): Column {
-        if (count * 8 > len(data) - at) {
+    // Doubles, or floats if the width is 4.
+    private function doubles(byte[] data, int at, int count, int width): Column {
+        if (count * width > len(data) - at) {
             throw new QueryException("a page is cut short");
         }
-        Column column = Column::sized(Type::Double, count);
-        double[] doubles = column->doubles;
-        double[] powers = this->powers;
-        int[] numbers = plain_64(data, at, count);
-        for (int index = 0; index < count; index++) {
-            int bits = numbers[index];
-            int exponent = (bits >> 52) & 2047;
-            int digits = bits & 4503599627370495;
-            if (exponent == 2047) {
-                // Infinity, or not a number.
+        Column column = new Column(Type::Double);
+        column->doubles = bytes_to_doubles(data, at, count, width);
+        column->size = count;
+        foreach (column->doubles as index => value) {
+            if (!is_finite(value)) {
                 column->setNull(index);
-                continue;
             }
-            double size = to_double(exponent == 0 ? digits : digits | 4503599627370496) * powers[exponent];
-            doubles[index] = bits < 0 ? -size : size;
-        }
-        return column;
-    }
-
-    private function floats(byte[] data, int at, int count): Column {
-        Column column = Column::sized(Type::Double, count);
-        double[] doubles = column->doubles;
-        double[] powers = this->powers;
-        int[] numbers = plain_32(data, at, count);
-        for (int index = 0; index < count; index++) {
-            int bits = numbers[index];
-            int exponent = (bits >> 23) & 255;
-            int digits = bits & 8388607;
-            if (exponent == 255) {
-                column->setNull(index);
-                continue;
-            }
-            double size = to_double(exponent == 0 ? digits : digits | 8388608) * powers[(exponent == 0 ? 1 : exponent)
-                + 925];
-            doubles[index] = bits < 0 ? -size : size;
         }
         return column;
     }
@@ -339,32 +302,11 @@ private function spans(Node node, byte[] data, int at, int count, int encoding):
     }
 }
 
-private function plain_64(byte[] data, int at, int count): int[] {
-    if (count * 8 > len(data) - at) {
+private function plain_ints(byte[] data, int at, int count, int width): int[] {
+    if (count * width > len(data) - at) {
         throw new QueryException("a page is cut short");
     }
-    int[] numbers = new int[count];
-    for (int index = 0; index < count; index++) {
-        numbers[index] = to_int(data[at]) | (to_int(data[at + 1]) << 8) | (to_int(data[at + 2]) << 16)
-            | (to_int(data[at + 3]) << 24) | (to_int(data[at + 4]) << 32) | (to_int(data[at + 5]) << 40)
-            | (to_int(data[at + 6]) << 48) | (to_int(data[at + 7]) << 56);
-        at += 8;
-    }
-    return numbers;
-}
-
-private function plain_32(byte[] data, int at, int count): int[] {
-    if (count * 4 > len(data) - at) {
-        throw new QueryException("a page is cut short");
-    }
-    int[] numbers = new int[count];
-    for (int index = 0; index < count; index++) {
-        int bits = to_int(data[at]) | (to_int(data[at + 1]) << 8) | (to_int(data[at
-            + 2]) << 16) | (to_int(data[at + 3]) << 24);
-        numbers[index] = (bits << 32) >> 32;
-        at += 4;
-    }
-    return numbers;
+    return bytes_to_ints(data, at, count, width);
 }
 
 private function power_of_ten(int places): double {

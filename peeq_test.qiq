@@ -1,3 +1,4 @@
+import IntTable from "./table";
 import Test from "std/testing";
 import query, execute, export, describe, Query, Rows, ColumnInfo from "./peeq";
 import QueryException from "./errors";
@@ -874,4 +875,95 @@ function test_the_command(Test t): void {
     t->equal(run(["a", "b"]), 2);
     t->equal(run(["nope.csv"]), 1);
     t->equal(run(["select * from nope.csv"]), 1);
+}
+
+function test_int_table(Test t): void {
+    int[] far = [5, -9223372036854775807 - 1, 9223372036854775807, 5, 0, -1, 9223372036854775807];
+    int[] spread = [];
+    for (int index = 0; index < 5000; index++) {
+        spread[] = (index * 7919 % 3000 - 1500) * (index < 2500 ? 1 : 4000000000);
+    }
+    foreach ([far, spread, [3, 2, 1, 3, 100000, -100000, 2]] as keys) {
+        IntTable table = new IntTable();
+        map[int, int] known = {};
+        // A few at a time, so that it has to grow.
+        for (int from = 0; from < len(keys); from += 700) {
+            int[] some = keys[from:from + 700];
+            int[] numbers = new int[len(some)];
+            table->number(some, len(some), [], numbers);
+            foreach (some as row => key) {
+                int number = known[key] ?? len(known);
+                known[key] = number;
+                t->equal(numbers[row], number);
+            }
+        }
+        t->equal(table->size, len(known));
+        int[] found = new int[3];
+        table->find([keys[1], 77777777777, keys[0]], 3, [false, false, true], found);
+        t->equal(found, [known[keys[1]], -1, -1]);
+    }
+}
+
+function test_large_parts_from_processes(Test t): void {
+    string[] lines = ["id,part,amount,note,seen"];
+    for (int id = 0; id < 30000; id++) {
+        string note = id % 7 == 0 ? "" : id % 11 == 0 ? "\"two\nlines \u{1} é\"" : "note " + to_string(id % 9000);
+        lines[] = to_string(id) + "," + to_string(id * 7919 % 10007) + ","
+            + (id % 13 == 0 ? "" : to_string(to_double(id * 31 % 5003) / 8.0)) + "," + note + ","
+            + (id % 3 == 0 ? "true" : "false");
+    }
+    string text = implode(lines, "\n") + "\n";
+    string[] queries = [
+        "select * from @ order by id",
+        "select part, count(*), min(note), max(amount), sum(id), avg(amount), count(distinct note) from @ group by part order by part",
+        "select note, seen, max(id) from @ group by note, seen order by note, seen",
+        "select part, amount from @ where note like '%9%' order by amount desc, id limit 30"
+    ];
+    foreach (queries as sql) {
+        t->equal(on(text, sql, 4), on(text, sql, 1));
+    }
+}
+
+function test_like_patterns(Test t): void {
+    string text = "a\nab\nabc\nbc\nb\na%c\n";
+    map[string, int] wanted = {"ab" => 1, "a%" => 3, "%c" => 3, "%b%" => 4, "%" => 5, "%%" => 5, "a_c" => 2, "_" => 1,
+        "a%c" => 2, "%a%b%" => 2};
+    foreach (wanted as pattern => count) {
+        t->equal(on(text, "select count(*) n from @ where a like '" + pattern + "'"),
+            "[{\"n\":" + to_string(count) + "}]");
+    }
+}
+
+// Queries for the first rows leave out others early. Written so that they
+// can't, the same queries have to give the same.
+function test_first_rows(Test t): void {
+    string[] lines = ["id,part,x"];
+    for (int id = 0; id < 50000; id++) {
+        lines[] = to_string(id) + "," + to_string(id % 3) + "," + (id % 17 == 0 ? "" : to_string(id * 7919 % 5003));
+    }
+    string text = implode(lines, "\n") + "\n";
+    foreach (["x", "x desc", "x nulls first", "x desc nulls first", "x desc nulls last", "id"] as order) {
+        foreach (["row_number", "rank"] as name) {
+            string inner = "(select id, " + name + "() over (partition by part order by " + order + ") r from @)";
+            string wanted = on(text, "select * from " + inner + " t where r + 0 <= 4 order by id");
+            t->equal(on(text, "select * from " + inner + " t where r <= 4 order by id"), wanted);
+            t->equal(on(text, "with t as " + inner + " select * from t where t.r < 5 order by id", 3), wanted);
+        }
+        string source = temp_file("peeq-test-");
+        string path = source + ".parquet";
+        try {
+            file_put_contents(source, text);
+            new Query("select * from '" + source + "'")->writeTo(path);
+            string first = " from '" + path + "' order by " + order + ", id limit 20";
+            t->equal(new Query("select *" + first)->jobs(1)->run()->toJson(),
+                on(text, "select * from @ order by " + order + ", id limit 20"));
+        } finally {
+            unlink(source);
+            unlink(path);
+        }
+    }
+    // A query in WITH that's used twice is needed whole.
+    t->equal(on(text, "with t as (select row_number() over (order by id) r from @) "
+        + "select count(*) n, (select count(*) from t) whole from t where r <= 4"),
+        "[{\"n\":4,\"whole\":50000}]");
 }

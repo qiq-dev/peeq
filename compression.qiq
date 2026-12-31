@@ -2,6 +2,7 @@
 // Zstandard in zstd.qiq.
 import QueryException from "./errors";
 import unzstd from "./zstd";
+import copy_bytes, repeat_bytes, bytes_to_ints from "std/bytes";
 import gzdecode from "std/compress";
 
 // Copies `length` bytes of `to` from `distance` bytes back to `at`. The two
@@ -10,30 +11,36 @@ function copy_back(byte[] to, int at, int distance, int length): void {
     if (distance <= 0 || distance > at || at + length > len(to)) {
         throw new QueryException("the compressed data is damaged");
     }
-    int from = at - distance;
-    for (int index = 0; index < length; index++) {
-        to[at + index] = to[from + index];
-    }
+    repeat_bytes(to, at, distance, length);
 }
 
-function copy_bytes(byte[] from, int start, byte[] to, int at, int length): void {
+function copy_part(byte[] from, int start, byte[] to, int at, int length): void {
     if (start + length > len(from) || at + length > len(to)) {
         throw new QueryException("the compressed data is damaged");
     }
-    for (int index = 0; index < length; index++) {
-        to[at + index] = from[start + index];
-    }
+    copy_bytes(from, start, to, at, length);
 }
 
 // Decompresses data that a Parquet file says has `size` bytes, with the
 // codec it names by number.
 function decompress(byte[] data, int codec, int size): byte[] {
+    return decompress_part(data, 0, len(data), codec, size);
+}
+
+// The same, for data[from:to].
+function decompress_part(byte[] whole, int from, int to, int codec, int size): byte[] {
+    if (codec == 1) {
+        // The most common one needn't have a copy.
+        if (from < 0 || to > len(whole)) {
+            throw new QueryException("the compressed data is damaged");
+        }
+        return unsnappy(whole, from, to, size);
+    }
+    byte[] data = whole[from:to];
     byte[] result = [];
     switch (codec) {
         case 0:
             return data;
-        case 1:
-            result = unsnappy(data, size);
         case 2:
             try {
                 result = size == 0 ? [] : gzdecode(data);
@@ -56,12 +63,12 @@ function decompress(byte[] data, int codec, int size): byte[] {
     return result;
 }
 
-private function unsnappy(byte[] data, int size): byte[] {
-    int at = 0;
+private function unsnappy(byte[] data, int from, int end, int size): byte[] {
+    int at = from;
     // The size, 7 bits at a time.
     int stated = 0;
     int shift = 0;
-    while (at < len(data) && shift < 35) {
+    while (at < end && shift < 35) {
         int b = to_int(data[at]);
         at++;
         stated |= (b & 127) << shift;
@@ -74,7 +81,6 @@ private function unsnappy(byte[] data, int size): byte[] {
         throw new QueryException("the compressed data is damaged");
     }
     byte[] result = new byte[size];
-    int end = len(data);
     int written = 0;
     while (at < end) {
         int tag = to_int(data[at]);
@@ -91,7 +97,7 @@ private function unsnappy(byte[] data, int size): byte[] {
                 at += bytes;
             }
             length++;
-            copy_bytes(data, at, result, written, length);
+            copy_part(data, at, result, written, length);
             at += length;
             written += length;
             continue;
@@ -113,7 +119,7 @@ private function unsnappy(byte[] data, int size): byte[] {
         copy_back(result, written, distance, length);
         written += length;
     }
-    if (written != size) {
+    if (written != size || at != end) {
         throw new QueryException("the compressed data is damaged");
     }
     return result;
@@ -137,7 +143,7 @@ private function unlz4(byte[] data, int from, int to, byte[] result, int start):
                 }
             }
         }
-        copy_bytes(data, at, result, written, length);
+        copy_part(data, at, result, written, length);
         at += length;
         written += length;
         if (at >= to) {
@@ -183,5 +189,5 @@ private function unlz4_framed(byte[] data, int size): byte[] {
 }
 
 private function big_endian(byte[] data, int at): int {
-    return (to_int(data[at]) << 24) | (to_int(data[at + 1]) << 16) | (to_int(data[at + 2]) << 8) | to_int(data[at + 3]);
+    return bytes_to_ints(data, at, 1, width: 4, signed: false, bigEndian: true)[0];
 }

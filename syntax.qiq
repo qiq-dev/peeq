@@ -97,6 +97,9 @@ class Order {
 
 // A query that WITH gives a name to, and maybe to its columns.
 class Common {
+    // Whether the query is only used in one place.
+    public bool once = false;
+
     function __construct(public string name, public string[] columns, public Select select) {}
 }
 
@@ -132,6 +135,9 @@ class Select {
     public int offset = 0;
     // The results of the queries in its expressions.
     public Lookup[] lookups = [];
+    // For a query in FROM: results that the outer one only wants rows with
+    // up to some number of.
+    public map[string, int] atMost = {};
 
     function copy(): Select {
         Select copy = new Select();

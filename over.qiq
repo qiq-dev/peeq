@@ -5,6 +5,7 @@ import Column, Type, Batch from "./column";
 import Grouper from "./groups";
 import Node from "./nodes";
 import Sorter, all_rows from "./sort";
+import Task, parallel from "std/async";
 import add_exact, min, max from "std/math";
 
 // Where a frame, the rows that a function looks at, starts or ends.
@@ -56,14 +57,23 @@ class WindowStage {
     public bool[] nullsFirst = [];
     public int limit = -1;
     public int offset = 0;
+    // How many processes to use.
+    public int jobs = 1;
 
     function apply(Batch rows): Batch {
         Batch wide = new Batch(rows->columns[:], rows->size);
         foreach (this->calls as call) {
-            wide->columns[] = window_column(call, rows);
+            wide->columns[] = window_column(call, rows, this->jobs);
         }
-        Batch results = Batch::empty(array_map(this->outputs, fn(Node node) => node->type));
-        results->append(new Batch(array_map(this->outputs, fn(Node node) => node->eval(wide)), wide->size));
+        Batch results = new Batch(array_map(this->outputs, function(Node node): Column {
+            Column values = node->eval(wide);
+            if (!values->constant) {
+                return values;
+            }
+            Column each = new Column(node->type);
+            each->appendAll(values, wide->size);
+            return each;
+        }), wide->size);
         Column[] by = [];
         foreach (this->orders as order) {
             by[] = order->eval(wide);
@@ -84,11 +94,22 @@ class WindowStage {
         }
         int from = min(this->offset, len(wanted));
         int to = this->limit < 0 || this->limit > len(wanted) - from ? len(wanted) : from + this->limit;
+        if (len(by) == 0 && !this->distinct && to - from == results->size) {
+            return results;
+        }
         return results->pick(wanted[from:to]);
     }
 }
 
-private function window_column(WindowCall call, Batch rows): Column {
+// What one process found for some of the partitions: the values are in the
+// order that the rows were placed in.
+private class WindowPart {
+    public string failure = "";
+
+    function __construct(public int from, public Column values) {}
+}
+
+private function window_column(WindowCall call, Batch rows, int jobs): Column {
     int size = rows->size;
     Column result = Column::sized(call->type, size);
     if (size == 0) {
@@ -115,14 +136,94 @@ private function window_column(WindowCall call, Batch rows): Column {
     Sorter sorter = new Sorter(array_map(call->orders, fn(int slot) => rows->columns[slot]), call->frame->descending,
         call->frame->nullsFirst);
     Column[] arguments = array_map(call->arguments, fn(int slot) => rows->columns[slot]);
-    for (int number = 0; number < grouper->size; number++) {
+    if (jobs < 2 || size < 200000 || grouper->size < 2) {
+        work(call, starts, placed, 0, grouper->size, sorter, arguments, result);
+        return result;
+    }
+
+    // Partitions don't depend on each other, so processes can share them,
+    // with about as many rows for each.
+    Task<WindowPart>[] tasks = [];
+    int first = 0;
+    for (int number = 1; number <= grouper->size; number++) {
+        if (number < grouper->size && starts[number] - starts[first] < size / jobs) {
+            continue;
+        }
+        int from = first;
+        int to = number;
+        tasks[] = parallel(function(): WindowPart {
+            WindowPart part = new WindowPart(starts[from], new Column(call->type));
+            try {
+                work(call, starts, placed, from, to, sorter, arguments, result);
+                part->values = result->pick(placed[starts[from]:starts[to]]);
+            } catch (QueryException e) {
+                part->failure = e->getMessage();
+            }
+            return part;
+        });
+        first = number;
+    }
+    string failure = "";
+    ?RuntimeException lost = null;
+    foreach (tasks as task) {
+        try {
+            WindowPart part = task->await();
+            if (part->failure != "" && failure == "") {
+                failure = part->failure;
+            }
+            if (failure == "" && lost == null) {
+                put_back(part->values, placed, part->from, result);
+            }
+        } catch (RuntimeException e) {
+            lost = e;
+        }
+    }
+    if (lost != null) {
+        throw lost;
+    }
+    if (failure != "") {
+        throw new QueryException(failure);
+    }
+    return result;
+}
+
+// Works out the partitions from `first` to `last`.
+private function work(WindowCall call, int[] starts, int[] placed, int first, int last, Sorter sorter,
+    Column[] arguments, Column result): void {
+    for (int number = first; number < last; number++) {
         int[] members = placed[starts[number]:starts[number + 1]];
         if (len(call->orders) > 0) {
             members = sorter->sort(members);
         }
         new Partition(call, members, sorter, arguments, result)->work();
     }
-    return result;
+}
+
+// Puts each value in the row that it's for.
+private function put_back(Column values, int[] placed, int from, Column result): void {
+    int size = values->size;
+    if (values->type == Type::Double) {
+        double[] all = values->doubles;
+        double[] to = result->doubles;
+        for (int at = 0; at < size; at++) {
+            to[placed[from + at]] = all[at];
+        }
+    } else if (values->type->isText()) {
+        for (int at = 0; at < size; at++) {
+            result->texts[placed[from + at]] = values->texts[at];
+        }
+    } else {
+        int[] all = values->ints;
+        int[] to = result->ints;
+        for (int at = 0; at < size; at++) {
+            to[placed[from + at]] = all[at];
+        }
+    }
+    foreach (values->nulls as at => missing) {
+        if (missing) {
+            result->setNull(placed[from + at]);
+        }
+    }
 }
 
 // Whether a function depends on which rows are equal in the order.
@@ -226,6 +327,10 @@ private final class Partition {
 
     private function shift(int direction): void {
         Column values = this->arguments[0];
+        if (len(this->arguments) == 1 && !values->constant) {
+            this->shiftByOne(direction, values);
+            return;
+        }
         for (int at = 0; at < this->size; at++) {
             int row = this->rows[at];
             int distance = 1;
@@ -245,6 +350,31 @@ private final class Partition {
                 this->put(row, this->arguments[2], row);
             } else {
                 this->result->setNull(row);
+            }
+        }
+    }
+
+    private function shiftByOne(int direction, Column values): void {
+        int[] rows = this->rows;
+        int size = this->size;
+        this->result->setNull(rows[direction < 0 ? 0 : size - 1]);
+        int first = direction < 0 ? 1 : 0;
+        int last = direction < 0 ? size : size - 1;
+        if (len(values->nulls) > 0 || values->type->isText()) {
+            for (int at = first; at < last; at++) {
+                this->put(rows[at], values, rows[at + direction]);
+            }
+        } else if (values->type == Type::Double) {
+            double[] from = values->doubles;
+            double[] to = this->result->doubles;
+            for (int at = first; at < last; at++) {
+                to[rows[at]] = from[rows[at + direction]];
+            }
+        } else {
+            int[] from = values->ints;
+            int[] to = this->result->ints;
+            for (int at = first; at < last; at++) {
+                to[rows[at]] = from[rows[at + direction]];
             }
         }
     }

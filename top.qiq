@@ -1,0 +1,137 @@
+// For queries that only want the first rows of each partition, such as
+//   select * from (select *, row_number() over (...) r from ...) where r <= 3
+// Leaves out the others as they're read, before the window function.
+import Column, Type, Batch from "./column";
+import Grouper from "./groups";
+import Sorter from "./sort";
+import max from "std/math";
+
+// What to leave out. The numbers are of the columns with what's in PARTITION
+// BY and ORDER BY.
+class TopRows {
+    // `ties` is whether rows that are equal to the last one wanted are too,
+    // as for RANK.
+    function __construct(public int count, public bool ties, public int[] partition, public int[] orders,
+        public bool[] descending, public bool[] nullsFirst) {}
+}
+
+final class TopFilter {
+    // How many rows there have to be before looking for ones to leave out.
+    private int next = 16384;
+    private Grouper grouper;
+    // For each partition: whether it has as many rows as are wanted, and what
+    // the last of those has for the first thing they're ordered by.
+    private bool[] full = [];
+    private int[] ints = [];
+    private double[] doubles = [];
+
+    function __construct(private TopRows top, Type[] types) {
+        this->grouper = new Grouper(array_map(top->partition, fn(int slot) => types[slot]));
+    }
+
+    private function numbers(Batch rows): int[] {
+        int[] numbers = this->grouper->numbers(array_map(this->top->partition, fn(int slot) => rows->columns[slot]),
+            rows->size);
+        while (len(this->full) < this->grouper->size) {
+            this->full[] = false;
+            this->ints[] = 0;
+            this->doubles[] = 0;
+        }
+        return numbers;
+    }
+
+    // Adds to `all` the rows that may be among the first of their partitions,
+    // and returns what's left of it.
+    function add(Batch all, Batch rows): Batch {
+        all->append(this->admit(rows));
+        return all->size < this->next ? all : this->prune(all);
+    }
+
+    private function admit(Batch rows): Batch {
+        if (len(this->full) == 0 || len(this->top->orders) == 0) {
+            return rows;
+        }
+        Column by = rows->columns[this->top->orders[0]];
+        if (by->constant || by->type->isText()) {
+            return rows;
+        }
+        int[] numbers = this->numbers(rows);
+        bool[] full = this->full;
+        bool descending = this->top->descending[0];
+        bool nulls = len(by->nulls) > 0;
+        int[] kept = [];
+        for (int row = 0; row < rows->size; row++) {
+            int number = numbers[row];
+            bool may = !full[number] || (nulls && by->nulls[row]);
+            if (!may && by->type == Type::Double) {
+                double limit = this->doubles[number];
+                may = descending ? by->doubles[row] >= limit : by->doubles[row] <= limit;
+            } else if (!may) {
+                int limit = this->ints[number];
+                may = descending ? by->ints[row] >= limit : by->ints[row] <= limit;
+            }
+            if (may) {
+                kept[] = row;
+            }
+        }
+        return len(kept) == rows->size ? rows : rows->pick(kept);
+    }
+
+    // Only the first rows of each partition, in the order they were in.
+    function prune(Batch rows): Batch {
+        TopRows top = this->top;
+        int[] numbers = this->numbers(rows);
+        int count = this->grouper->size;
+        int[] starts = new int[count + 1];
+        for (int row = 0; row < rows->size; row++) {
+            starts[numbers[row] + 1]++;
+        }
+        for (int number = 0; number < count; number++) {
+            starts[number + 1] += starts[number];
+        }
+        int[] next = starts[:];
+        int[] placed = new int[rows->size];
+        for (int row = 0; row < rows->size; row++) {
+            placed[next[numbers[row]]] = row;
+            next[numbers[row]]++;
+        }
+        Column[] by = array_map(top->orders, fn(int slot) => rows->columns[slot]);
+        Sorter sorter = new Sorter(by, top->descending, top->nullsFirst);
+        bool[] wanted = new bool[rows->size];
+        for (int number = 0; number < count; number++) {
+            int size = starts[number + 1] - starts[number];
+            int end = size;
+            int[] members = placed[starts[number]:starts[number + 1]];
+            if (size >= top->count) {
+                members = sorter->sort(members);
+                end = top->count;
+                int last = members[end - 1];
+                while (top->ties && end < size && sorter->compare(last, members[end]) == 0) {
+                    end++;
+                }
+                if (len(by) > 0 && !by[0]->constant && !by[0]->isNull(last) && !by[0]->type->isText()) {
+                    this->full[number] = true;
+                    if (by[0]->type == Type::Double) {
+                        this->doubles[number] = by[0]->doubles[last];
+                    } else {
+                        this->ints[number] = by[0]->ints[last];
+                    }
+                } else {
+                    this->full[number] = false;
+                }
+            }
+            for (int at = 0; at < end; at++) {
+                wanted[members[at]] = true;
+            }
+        }
+        int[] kept = [];
+        foreach (wanted as row => isWanted) {
+            if (isWanted) {
+                kept[] = row;
+            }
+        }
+        // With many small partitions there's little to leave out.
+        this->next = max(16384, len(kept) * 2 > rows->size ? rows->size * 4 : len(kept) * 2);
+        return len(kept) == rows->size ? rows : rows->pick(kept);
+    }
+}
