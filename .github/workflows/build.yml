@@ -1,0 +1,101 @@
+# Tests and builds peeq natively on x86-64 and arm64 Linux, on every push to
+# main and every pull request (or by hand, from the Actions tab). For a
+# version tag (v0.1.0), it also makes a draft GitHub release with both
+# binaries and their checksums attached, to write the release notes for and
+# publish.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            qiq_sha256: 0ef074f08c6aee16334f2ec7571b7f9f3652b292788f34221d3a267d221110c5
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            qiq_sha256: e6a909d46452abd50f5e1a244ed2c9165e1e8d2b049678f020534a7217cf03a2
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    env:
+      # When changing this, change the checksums above too.
+      QIQ_VERSION: 1.2.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install qiq
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bin/qiq" \
+            "https://github.com/qiq-dev/qiq/releases/download/v$QIQ_VERSION/qiq-$QIQ_VERSION-${{ matrix.arch }}-linux"
+          echo "${{ matrix.qiq_sha256 }}  $RUNNER_TEMP/bin/qiq" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/bin/qiq"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Check the formatting
+        run: qiq fmt --check
+
+      - name: Test
+        run: qiq test
+
+      - name: Build
+        run: |
+          qiq build main.qiq -o peeq
+          version=$(./peeq --version | cut -d' ' -f2)
+          mkdir dist
+          cp peeq "dist/peeq-$version-${{ matrix.arch }}-linux"
+
+      - name: Try the program on a file
+        run: |
+          printf 'name,age\nAda,36\nLin,29\n' > try.csv
+          ./peeq "select name from try.csv where age > 30" -o try.json
+          jq -e '. == [{"name": "Ada"}]' try.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peeq-${{ matrix.arch }}-linux
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Check that the tag matches peeq's version
+        run: |
+          if [ ! -f "dist/peeq-${GITHUB_REF_NAME#v}-x86_64-linux" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but the version in cli.qiq differs: $(ls dist | xargs)"
+            exit 1
+          fi
+
+      - name: Make a draft release with both binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd dist && sha256sum peeq-* > SHA256SUMS)
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --draft --title "peeq ${GITHUB_REF_NAME#v}" --notes "Release notes to come."
+          fi

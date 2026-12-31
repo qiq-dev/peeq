@@ -22,7 +22,19 @@ curl -s https://example.com/data.json | peeq "select id, user.name from - limit 
 
 ## Install
 
-Build it with [qiq](https://qiq-lang.com/) 1.2 or later, on Linux:
+Download the program for Linux on x86-64:
+
+```sh
+curl -fLo peeq https://github.com/qiq-dev/peeq/releases/download/v0.1.0/peeq-0.1.0-x86_64-linux
+chmod +x peeq
+sudo mv peeq /usr/local/bin/
+```
+
+On arm64, such as AWS Graviton or a 64-bit Raspberry Pi, download `peeq-0.1.0-aarch64-linux` instead. All versions, with their checksums, are on the [releases page](https://github.com/qiq-dev/peeq/releases).
+
+It's a single static executable, so you can also copy it to any other Linux machine of the same architecture.
+
+To build it yourself, with [qiq](https://qiq-lang.com/) 1.2 or later:
 
 ```sh
 qiq build main.qiq -o peeq
